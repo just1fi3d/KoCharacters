@@ -119,6 +119,7 @@ function UICharacter.handleIncomingConflicts(plugin, book_id, new_chars, on_done
 
     local distinct_pairs = plugin.db:loadDistinctPairs(book_id)
     new_chars = UtilsCharacter.deduplicateIncoming(new_chars, distinct_pairs)
+    UtilsCharacter.canonicalizeAliasHits(existing, new_chars)
     local conflicts = UtilsCharacter.findIncomingConflicts(existing, new_chars, distinct_pairs)
     if #conflicts == 0 then on_done(new_chars); return end
 

@@ -406,18 +406,53 @@ end
 -- Async queue
 -- ---------------------------------------------------------------------------
 
+-- Backfill (pending-page drain) sends several pages per request so a return
+-- from offline costs a handful of API calls instead of one per page.
+local BACKFILL_BATCH_PAGES = 4
+-- Pause after a multi-page job before the next one starts, so a long backlog
+-- neither hammers the API nor keeps the device's CPU busy back to back.
+local BACKFILL_PACE_SECONDS = 4
+
+-- Pages a queued job covers (single-page jobs carry `pageno`, batches `pages`).
+local function jobPages(job)
+    return job.pages or { job.pageno }
+end
+
+local function queueHasPage(queue, job_type, pageno)
+    for _, job in ipairs(queue) do
+        if job.type == job_type then
+            for _, p in ipairs(jobPages(job)) do
+                if p == pageno then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- Group sorted page numbers into batch jobs of up to BACKFILL_BATCH_PAGES pages.
+-- Pages must be close together to share a request (a gap of more than a few
+-- pages means different text, so a new batch starts).
+local function enqueueBatches(queue, job_type, pageset)
+    local pages = {}
+    for pageno in pairs(pageset) do table.insert(pages, pageno) end
+    table.sort(pages)
+    local batch
+    for _, pageno in ipairs(pages) do
+        if not batch or #batch >= BACKFILL_BATCH_PAGES or pageno - batch[#batch] > BACKFILL_BATCH_PAGES then
+            batch = {}
+            table.insert(queue, { type = job_type, pages = batch, batch = true })
+        end
+        table.insert(batch, pageno)
+    end
+end
+
 -- char_scanned: true if the character page-scan is already done (codex-only job)
 function Extraction:_enqueuePageJobs(pageno, char_scanned)
     local book_id = self._get_book_id()
     if not book_id then return end
 
-    local has_char, has_codex = false, false
-    for _, job in ipairs(self._extract_queue) do
-        if job.pageno == pageno then
-            if job.type == "character" then has_char = true end
-            if job.type == "codex"     then has_codex = true end
-        end
-    end
+    local has_char  = queueHasPage(self._extract_queue, "character", pageno)
+    local has_codex = queueHasPage(self._extract_queue, "codex", pageno)
 
     if not char_scanned and not has_char then
         -- Character job also runs codex enrichment on the same page text
@@ -483,29 +518,62 @@ function Extraction:_buildSkipLists(book_id, text_lower)
     return skip_names, chars_in_text
 end
 
-function Extraction:_processCharacterJob(job, book_id)
-    local pageno = job.pageno
+-- Advance the queue after a job; multi-page (backfill) jobs pause first.
+function Extraction:_finishJob(job)
+    if job.batch and #self._extract_queue > 0 then
+        local self_ref = self
+        UIManager:scheduleIn(BACKFILL_PACE_SECONDS, function() self_ref:_processNextInQueue() end)
+    else
+        self:_processNextInQueue()
+    end
+end
 
-    -- Re-check: page may have been scanned by a previous queue item or chapter scan
-    if self.db:isPageScanned(book_id, pageno) then
-        self.db:removePendingPages(book_id, { pageno })
+function Extraction:_processCharacterJob(job, book_id)
+    -- A job covers one page, or several for a backfill batch. Pages already
+    -- scanned (by an earlier queue item or chapter scan) are dropped.
+    local pages, texts = {}, {}
+    for _, p in ipairs(jobPages(job)) do
+        if self.db:isPageScanned(book_id, p) then
+            self.db:removePendingPages(book_id, { p })
+        else
+            local text = EpubReader.getPageText(self.ui.document, p)
+            if not text or #text < 20 then
+                self.db:markPageScanned(book_id, p)
+            else
+                table.insert(pages, p)
+                table.insert(texts, text)
+            end
+        end
+    end
+    if #pages == 0 then
         self:_processNextInQueue()
         return
     end
-
-    local page_text, err = EpubReader.getPageText(self.ui.document, pageno)
-    if not page_text or #page_text < 20 then
-        self.db:markPageScanned(book_id, pageno)
-        self:_processNextInQueue()
-        return
+    local first_page = pages[1]
+    local pageno     = pages[#pages]   -- page attributed to merged data and logs
+    local page_label = (#pages > 1) and ("pp." .. first_page .. "-" .. pageno) or ("p." .. pageno)
+    local page_text  = table.concat(texts, "\n---\n")
+    local function markPending()
+        for _, p in ipairs(pages) do self.db:markPagePending(book_id, p) end
+    end
+    -- A batch that fails permanently is split into single-page jobs so one bad
+    -- response (e.g. truncated JSON from the larger request) cannot skip every page.
+    local function markScanned()
+        if #pages > 1 then
+            for i = #pages, 1, -1 do
+                table.insert(self._extract_queue, 1, { type = "character", pageno = pages[i] })
+            end
+            return
+        end
+        for _, p in ipairs(pages) do self.db:markPageScanned(book_id, p) end
     end
 
     local skip_names, chars_in_text = self:_buildSkipLists(book_id, page_text:lower())
 
     local DataStorage    = require("datastorage")
     local tmp_dir        = DataStorage:getDataDir() .. "/kocharacters"
-    self._curl_req_file  = tmp_dir .. "/.async_req_"  .. tostring(pageno) .. ".json"
-    self._curl_resp_file = tmp_dir .. "/.async_resp_" .. tostring(pageno) .. ".json"
+    self._curl_req_file  = tmp_dir .. "/.async_req_"  .. tostring(first_page) .. ".json"
+    self._curl_resp_file = tmp_dir .. "/.async_resp_" .. tostring(first_page) .. ".json"
     os.remove(self._curl_resp_file)
 
     local api_key    = self._get_api_key()
@@ -516,15 +584,15 @@ function Extraction:_processCharacterJob(job, book_id)
 
     if not ok then
         logger.warn("KoCharacters: async buildRequestFile failed: " .. tostring(build_err))
-        self.db:markPageScanned(book_id, pageno)
-        self:_processNextInQueue()
+        markScanned()
+        self:_finishJob(job)
         return
     end
 
     if not GeminiClient.isOnline() then
         os.remove(self._curl_req_file)
-        self.db:markPagePending(book_id, pageno)
-        logger.info("KoCharacters: offline — page " .. tostring(pageno) .. " queued as pending")
+        markPending()
+        logger.info("KoCharacters: offline — " .. page_label .. " queued as pending")
         self:_processNextInQueue()
         return
     end
@@ -541,7 +609,7 @@ function Extraction:_processCharacterJob(job, book_id)
     self:showScanIndicator()
 
     local poll_start   = os.time()
-    local poll_timeout = 35
+    local poll_timeout = (#pages > 1) and 60 or 35
     local page_ref     = pageno
     local book_ref     = book_id
     local resp_file    = self._curl_resp_file
@@ -555,10 +623,10 @@ function Extraction:_processCharacterJob(job, book_id)
             logger.warn("KoCharacters: async poll timeout for page " .. tostring(page_ref))
             os.remove(req_file)
             os.remove(resp_file)
-            self_ref.db:markPagePending(book_ref, page_ref)
+            markPending()
             self_ref:showExtractError()
-            self_ref._append_log(book_ref, "Auto-extract p." .. page_ref .. ": timed out — will retry")
-            self_ref:_processNextInQueue()
+            self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": timed out — will retry")
+            self_ref:_finishJob(job)
             return
         end
 
@@ -576,7 +644,7 @@ function Extraction:_processCharacterJob(job, book_id)
             return
         end
 
-        logger.info("KoCharacters: async response ready page=" .. tostring(page_ref) .. " size=" .. tostring(size))
+        logger.info("KoCharacters: async response ready " .. page_label .. " size=" .. tostring(size))
         os.remove(req_file)
         local characters, api_err, usage, book_context = client:parseResponseFile(resp_file)
         os.remove(resp_file)
@@ -591,18 +659,18 @@ function Extraction:_processCharacterJob(job, book_id)
                     local delay = 8 * (2 ^ retries)
                     job.retries = retries + 1
                     table.insert(self_ref._extract_queue, 1, job)
-                    self_ref._append_log(book_ref, "Auto-extract p." .. page_ref .. ": API busy — retry " .. job.retries .. "/2 in " .. delay .. "s")
+                    self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": API busy — retry " .. job.retries .. "/2 in " .. delay .. "s")
                     UIManager:scheduleIn(delay, function() self_ref:_processNextInQueue() end)
                 else
-                    self_ref.db:markPagePending(book_ref, page_ref)
+                    markPending()
                     self_ref:showExtractError(tostring(api_err):find("Network error") ~= nil)
-                    self_ref._append_log(book_ref, "Auto-extract p." .. page_ref .. ": API busy — max retries, marked pending (" .. err_str .. ")")
-                    self_ref:_processNextInQueue()
+                    self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": API busy — max retries, marked pending (" .. err_str .. ")")
+                    self_ref:_finishJob(job)
                 end
             else
-                self_ref.db:markPageScanned(book_ref, page_ref)
-                self_ref._append_log(book_ref, "Auto-extract p." .. page_ref .. ": API error — skipped (" .. err_str .. ")")
-                self_ref:_processNextInQueue()
+                markScanned()
+                self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": API error — skipped (" .. err_str .. ")")
+                self_ref:_finishJob(job)
             end
             return
         end
@@ -612,15 +680,15 @@ function Extraction:_processCharacterJob(job, book_id)
             self_ref.db:saveBookContext(book_ref, book_context)
         end
 
-        self_ref.db:markPageScanned(book_ref, page_ref)
-        self_ref.db:removePendingPages(book_ref, { page_ref })
+        markScanned()
+        self_ref.db:removePendingPages(book_ref, pages)
 
         if not characters or #characters == 0 then
             self_ref:showExtractedCount(0, page_ref)
             self_ref:_runCodexEnrichment(book_ref, page_ref, page_text, function()
                 self_ref:_drainCharacterPending(book_ref)
-                self_ref:_processNextInQueue()
-            end)
+                self_ref:_finishJob(job)
+            end, nil, pages)
             return
         end
 
@@ -631,12 +699,12 @@ function Extraction:_processCharacterJob(job, book_id)
             end
             local _names = {}
             for _, c in ipairs(characters) do table.insert(_names, c.name or "?") end
-            self_ref._append_log(book_ref, "Auto-extract p." .. page_ref .. ": " .. #characters .. " character(s) found (" .. table.concat(_names, ", ") .. ")")
+            self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": " .. #characters .. " character(s) found (" .. table.concat(_names, ", ") .. ")")
             self_ref:showExtractedCount(#characters, page_ref)
             self_ref:_runCodexEnrichment(book_ref, page_ref, page_text, function()
                 self_ref:_drainCharacterPending(book_ref)
-                self_ref:_processNextInQueue()
-            end)
+                self_ref:_finishJob(job)
+            end, nil, pages)
         end, page_ref, true)
     end
 
@@ -645,20 +713,44 @@ function Extraction:_processCharacterJob(job, book_id)
 end
 
 function Extraction:_processCodexJob(job, book_id)
-    local pageno    = job.pageno
-    local page_text = EpubReader.getPageText(self.ui.document, pageno)
-    if not page_text or #page_text < 20 then
-        self:_processNextInQueue()
+    local pages, texts = {}, {}
+    for _, p in ipairs(jobPages(job)) do
+        local text = EpubReader.getPageText(self.ui.document, p)
+        if text and #text >= 20 then
+            table.insert(pages, p)
+            table.insert(texts, text)
+        end
+    end
+    if #pages == 0 then
+        self:_finishJob(job)
         return
     end
-    self:_runCodexEnrichment(book_id, pageno, page_text, function()
-        self:_processNextInQueue()
-    end)
+    self:_runCodexEnrichment(book_id, pages[#pages], table.concat(texts, "\n---\n"), function()
+        self:_finishJob(job)
+    end, nil, pages)
 end
 
 -- Async codex enrichment — spawns a subprocess and polls, then calls on_done when finished.
 -- retries tracks how many times this page has already been retried (default 0, max 2).
-function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, retries)
+-- pages (optional): every page whose text is in page_text (batch); pageno is the last.
+function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, retries, pages)
+    pages = pages or { pageno }
+    local function markCodexPending()
+        for _, p in ipairs(pages) do
+            self._codex_pending[p] = true
+            self.db_codex:markPagePending(book_id, p)
+        end
+    end
+    -- Permanent failure: a batch is retried page by page; a single page is given up on.
+    local function markCodexError()
+        if #pages > 1 then
+            for i = #pages, 1, -1 do
+                table.insert(self._extract_queue, 1, { type = "codex", pageno = pages[i] })
+            end
+        else
+            self._codex_error_pages[pageno] = true
+        end
+    end
     if self._codex_error_pages[pageno] then
         if on_done then on_done() end
         return
@@ -690,7 +782,7 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
         self._get_codex_update_prompt and self._get_codex_update_prompt())
     if not ok then
         logger.warn("KoCharacters: codex buildRequestFile failed: " .. tostring(build_err))
-        self._codex_error_pages[pageno] = true
+        markCodexError()
         if on_done then on_done() end
         return
     end
@@ -698,8 +790,7 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
     if not GeminiClient.isOnline() then
         os.remove(req_file)
         self:hideScanIndicator()
-        self._codex_pending[pageno] = true
-        self.db_codex:markPagePending(book_id, pageno)
+        markCodexPending()
         logger.info("KoCharacters: offline — codex page " .. tostring(pageno) .. " queued as pending")
         if on_done then on_done() end
         return
@@ -715,7 +806,7 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
     os.execute(lua_cmd)
 
     local poll_start   = os.time()
-    local poll_timeout = 35
+    local poll_timeout = (#pages > 1) and 60 or 35
     local self_ref     = self
 
     local function poll()
@@ -723,8 +814,7 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
             logger.warn("KoCharacters: codex poll timeout page=" .. tostring(pageno))
             os.remove(req_file)
             os.remove(resp_file)
-            self_ref._codex_pending[pageno] = true
-            self_ref.db_codex:markPagePending(book_id, pageno)
+            markCodexPending()
             self_ref:showExtractError()
             self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": timed out — will retry")
             if on_done then on_done() end
@@ -756,17 +846,16 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
                     local delay = 8 * (2 ^ r)
                     self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": API busy — retry " .. (r + 1) .. "/2 in " .. delay .. "s")
                     UIManager:scheduleIn(delay, function()
-                        self_ref:_runCodexEnrichment(book_id, pageno, page_text, on_done, r + 1)
+                        self_ref:_runCodexEnrichment(book_id, pageno, page_text, on_done, r + 1, pages)
                     end)
                 else
-                    self_ref._codex_pending[pageno] = true
-                    self_ref.db_codex:markPagePending(book_id, pageno)
+                    markCodexPending()
                     self_ref:showExtractError(tostring(api_err):find("Network error") ~= nil)
                     self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": API busy — max retries, marked pending (" .. err_str .. ")")
                     if on_done then on_done() end
                 end
             else
-                self_ref._codex_error_pages[pageno] = true
+                markCodexError()
                 self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": API error — skipped (" .. err_str .. ")")
                 if on_done then on_done() end
             end
@@ -774,8 +863,10 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
         end
 
         if usage then self_ref._record_usage(usage) end
-        self_ref._codex_pending[pageno] = nil
-        self_ref.db_codex:removePendingPage(book_id, pageno)
+        for _, p in ipairs(pages) do
+            self_ref._codex_pending[p] = nil
+            self_ref.db_codex:removePendingPage(book_id, p)
+        end
         if updated and #updated > 0 then
             self_ref.db_codex:merge(book_id, updated, pageno)
             self_ref.db_codex:normalizeConnections(book_id, self_ref.db:load(book_id))
@@ -794,19 +885,13 @@ end
 -- Re-enqueue character pages that were marked pending (offline or API busy).
 -- Called after a successful character extraction while the API is demonstrably reachable.
 function Extraction:_drainCharacterPending(book_id)
-    local pages = self.db:loadPendingPages(book_id)
-    if #pages == 0 then return end
-    for _, pageno in ipairs(pages) do
-        local already = false
-        for _, job in ipairs(self._extract_queue) do
-            if job.pageno == pageno and job.type == "character" then
-                already = true; break
-            end
-        end
-        if not already then
-            table.insert(self._extract_queue, { type = "character", pageno = pageno })
+    local wanted = {}
+    for _, pageno in ipairs(self.db:loadPendingPages(book_id)) do
+        if not queueHasPage(self._extract_queue, "character", pageno) then
+            wanted[pageno] = true
         end
     end
+    enqueueBatches(self._extract_queue, "character", wanted)
 end
 
 -- Re-enqueue codex pages that had a retryable error. Merges in-memory and on-disk pending
@@ -826,19 +911,14 @@ function Extraction:_drainCodexPending(book_id)
     if #pending == 0 then return end
     self._codex_pending = {}
     if book_id then self.db_codex:clearPendingPages(book_id) end
+    local wanted = {}
     for _, pageno in ipairs(pending) do
-        if not self._codex_error_pages[pageno] then
-            local already = false
-            for _, job in ipairs(self._extract_queue) do
-                if job.pageno == pageno and job.type == "codex" then
-                    already = true; break
-                end
-            end
-            if not already then
-                table.insert(self._extract_queue, { type = "codex", pageno = pageno })
-            end
+        if not self._codex_error_pages[pageno]
+            and not queueHasPage(self._extract_queue, "codex", pageno) then
+            wanted[pageno] = true
         end
     end
+    enqueueBatches(self._extract_queue, "codex", wanted)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1317,6 +1397,7 @@ function Extraction:doChapterScan(book_id, start_page, end_page)
             self_ref._append_log(book_id, "Chapter scan pp." .. batch_start .. "-" .. batch_end .. ": API error (" .. err_str .. ")")
         elseif characters and #characters > 0 then
             local ex_chars     = self_ref.db:load(book_id)
+            UtilsCharacter.canonicalizeAliasHits(ex_chars, characters)
             local ic           = UtilsCharacter.findIncomingConflicts(
                 ex_chars, characters, self_ref.db:loadDistinctPairs(book_id))
             local conflict_set = {}

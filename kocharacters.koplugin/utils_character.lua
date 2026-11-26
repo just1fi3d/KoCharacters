@@ -72,16 +72,73 @@ local NAME_PARTICLES = {
     ["bar"] = true, ["ben"] = true, ["ibn"] = true,
 }
 
--- Word tokens of ≥4 chars up to (not including) the first particle.
--- An apostrophe contraction ("d'Astibar", ASCII or typographic) is a particle
--- fused to its locative surname — it stops the scan the same way "di" would.
-local function significantWords(low)
+-- Honorifics, ranks and kinship/clerical titles. These are not part of a
+-- personal name: "Duke Carl" and "Duke John" share only a rank, so the title
+-- must not count as a shared name word. They still let "Doctor Bob" match
+-- "Bob Hammond" once the title is peeled off.
+local TITLES = {}
+for t in ([[doctor dr mr mrs ms miss mister madam madame sir ser dame lord lady
+    duke duchess count countess baron baroness earl marquis marchioness viscount
+    king queen prince princess emperor empress tsar sultan emir
+    captain capt commander general colonel major lieutenant sergeant corporal
+    admiral marshal chief inspector detective officer constable judge magistrate
+    professor prof reverend rev father mother brother sister uncle aunt
+    master mistress saint st elder abbot abbess bishop archbishop cardinal pope
+    priest chancellor warden don]]):gmatch("%S+") do
+    TITLES[t] = true
+end
+
+-- Word tokens of a lowercased name, up to (not including) the first particle,
+-- with honorifics removed. An apostrophe contraction ("d'Astibar", ASCII or
+-- typographic) is a particle fused to its locative surname — it stops the scan
+-- the same way "di" would. Trailing periods ("Dr.") are ignored.
+local function coreWords(low)
     local words = {}
     for w in low:gmatch("%S+") do
+        w = w:gsub("%.+$", "")
         if NAME_PARTICLES[w] or w:match("^%a'") or w:match("^%a\226\128\153") then break end
+        if w ~= "" then table.insert(words, w) end
+    end
+    -- Only LEADING titles are honorifics, and a name's last word is never
+    -- stripped: "Jack Bishop" keeps "bishop", a lone "Bishop" stays "bishop".
+    local first = 1
+    while first < #words and TITLES[words[first]] do first = first + 1 end
+    local core = {}
+    for i = first, #words do table.insert(core, words[i]) end
+    return core
+end
+
+-- Word tokens of ≥4 chars from coreWords, as a set.
+local function significantWords(low)
+    local words = {}
+    for _, w in ipairs(coreWords(low)) do
         if #w >= 4 then words[w] = true end
     end
     return words
+end
+
+-- Name with leading honorifics removed, other words (and particles) kept.
+local function stripLeadingTitles(low)
+    local toks = {}
+    for w in low:gmatch("%S+") do table.insert(toks, w) end
+    local first = 1
+    while first < #toks and TITLES[(toks[first]:gsub("%.+$", ""))] do first = first + 1 end
+    return table.concat(toks, " ", first)
+end
+
+-- True when every core word of the shorter name appears in the longer one
+-- ("bob" ⊂ "bob hammond"), allowing short given names that the ≥4-char
+-- shared-word rule misses. Every word of the shorter core must be ≥3 chars.
+local function coreWordsContained(a_low, b_low)
+    local wa, wb = coreWords(a_low), coreWords(b_low)
+    if #wa == 0 or #wb == 0 then return false end
+    if #wa > #wb then wa, wb = wb, wa end
+    local set = {}
+    for _, w in ipairs(wb) do set[w] = true end
+    for _, w in ipairs(wa) do
+        if #w < 3 or not set[w] then return false end
+    end
+    return true
 end
 
 -- Returns true when two already-lowercased names share a personal-name word
@@ -118,9 +175,49 @@ function UtilsCharacter.namesAreSimilar(a_low, b_low)
     -- character. Mirrors the AI-powered unnamed-match prompt's own rule: "Never
     -- match two unnamed characters together."
     if isUnnamedPlaceholder(a_low) and isUnnamedPlaceholder(b_low) then return false end
-    local dist      = UtilsCharacter.levenshtein(a_low, b_low)
-    local threshold = math.min(#a_low, #b_low) <= 6 and 1 or 2
-    return dist <= threshold or sharesSignificantWord(a_low, b_low)
+    -- Compare with honorifics removed so a shared rank ("Duke Carl"/"Duke John")
+    -- is neither close in edit distance nor a shared name word.
+    local a_core, b_core = stripLeadingTitles(a_low), stripLeadingTitles(b_low)
+    if #a_core >= 4 and #b_core >= 4 and a_core ~= b_core then
+        local dist      = UtilsCharacter.levenshtein(a_core, b_core)
+        local threshold = math.min(#a_core, #b_core) <= 6 and 1 or 2
+        if dist <= threshold then return true end
+    end
+    return sharesSignificantWord(a_low, b_low) or coreWordsContained(a_low, b_low)
+end
+
+-- Rewrite incoming characters whose name is a known ALIAS of an existing
+-- character (not its canonical name) to use the canonical name, keeping the
+-- incoming spelling and the existing aliases as aliases. merge() replaces a
+-- record wholesale, so without this an alias hit would rename the character
+-- to the alias and drop its aliases. Mutates and returns `incoming`.
+function UtilsCharacter.canonicalizeAliasHits(existing, incoming)
+    local by_name, by_alias = {}, {}
+    for _, ex_c in ipairs(existing) do
+        by_name[(ex_c.name or ""):lower()] = true
+        for _, al in ipairs(ex_c.aliases or {}) do
+            if al ~= "" and not by_alias[al:lower()] then by_alias[al:lower()] = ex_c end
+        end
+    end
+    for _, c in ipairs(incoming) do
+        local low = (c.name or ""):lower()
+        local ex_c = by_alias[low]
+        if ex_c and not by_name[low] then
+            local aliases, seen = {}, {}
+            local function add(a)
+                if a and a ~= "" and a:lower() ~= (ex_c.name or ""):lower() and not seen[a:lower()] then
+                    seen[a:lower()] = true
+                    table.insert(aliases, a)
+                end
+            end
+            for _, a in ipairs(ex_c.aliases or {}) do add(a) end
+            for _, a in ipairs(c.aliases or {}) do add(a) end
+            add(c.name)
+            c.name    = ex_c.name
+            c.aliases = aliases
+        end
+    end
+    return incoming
 end
 
 -- Compare incoming (new) characters against an existing list; return conflict pairs.
@@ -129,9 +226,22 @@ end
 -- different people; matching pairs are never reported again.
 function UtilsCharacter.findIncomingConflicts(existing, incoming, distinct_pairs)
     distinct_pairs = distinct_pairs or {}
+    -- Every existing name AND alias: an incoming name that already identifies a
+    -- tracked character is an update (merge() resolves it by name/alias), never a
+    -- conflict. Without this, "Duke John" keeps prompting against the similar
+    -- "Duke Carl" on every page even though "Duke John" is already tracked, and a
+    -- name the user already confirmed as an alias keeps re-prompting.
+    local known = {}
+    for _, ex_c in ipairs(existing) do
+        known[(ex_c.name or ""):lower()] = true
+        for _, al in ipairs(ex_c.aliases or {}) do
+            if al ~= "" then known[al:lower()] = true end
+        end
+    end
     local conflicts = {}
     for _, new_c in ipairs(incoming) do
         local new_low = (new_c.name or ""):lower()
+        if not known[new_low] then
         for _, ex_c in ipairs(existing) do
             local ex_low = (ex_c.name or ""):lower()
             if UtilsCharacter.namesAreSimilar(new_low, ex_low)
@@ -139,6 +249,7 @@ function UtilsCharacter.findIncomingConflicts(existing, incoming, distinct_pairs
                 table.insert(conflicts, { new_char = new_c, existing_char = ex_c })
                 break
             end
+        end
         end
     end
     return conflicts
