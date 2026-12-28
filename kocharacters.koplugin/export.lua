@@ -5,6 +5,7 @@
 local UIManager   = require("ui/uimanager")
 local InfoMessage  = require("ui/widget/infomessage")
 local logger       = require("logger")
+local UtilsCharacter = require("utils_character")
 
 local Export = {}
 
@@ -127,6 +128,8 @@ function Export.exportList(plugin)
             for _, m in ipairs(c.defining_moments) do table.insert(moment_parts, esc(m)) end
             p('<div class="field"><label>Defining Moments</label><p>' .. table.concat(moment_parts, "<br>") .. '</p></div>')
         end
+        local last_seen = UtilsCharacter.lastSeenText(c)
+        if last_seen then p('<div class="field"><p><i>' .. esc(last_seen) .. '</i></p></div>') end
         if c.physical_description and c.physical_description ~= "" then
             p('<div class="field"><label>Appearance</label><p>' .. esc(c.physical_description) .. '</p></div>')
         end

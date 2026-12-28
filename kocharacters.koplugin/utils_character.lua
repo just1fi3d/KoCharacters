@@ -7,8 +7,11 @@ local UtilsShared = require("utils_shared")
 
 local UtilsCharacter = {}
 
+-- "p.126: Was found unconscious" (page numbers are dropped when the book is repaginated)
+local function eventText(e) return (e.page and "p." .. e.page .. ": " or "") .. e.text end
+
 -- The view of a character record that goes into a prompt.
--- with_notes: include the hidden observation notes and page count (extraction only)
+-- with_notes: include the hidden notes, recent events and page count (extraction only)
 function UtilsCharacter.promptProfile(c, with_notes)
     local p = {
         name = c.name, aliases = c.aliases, identity_tags = c.identity_tags,
@@ -20,6 +23,8 @@ function UtilsCharacter.promptProfile(c, with_notes)
     if with_notes then
         p.pages_seen = #(c.seen_pages or {})
         p.notes      = UtilsNotes.forPrompt(c.obs_notes)
+        p.recent_events = {}
+        for i, e in ipairs(c.recent_events or {}) do p.recent_events[i] = eventText(e) end
     end
     return p
 end
@@ -230,7 +235,7 @@ function UtilsCharacter.applyCleanup(record, cleaned)
         record.name, record.aliases = cleaned.name, aliases
     end
     UtilsShared.overlayFields(record, cleaned, { physical_description = "string", background = "string" })
-    record.role = UtilsCharacter.mergeRole(record.role, cleaned.role)
+    if not record.role_chosen then record.role = UtilsCharacter.mergeRole(record.role, cleaned.role) end
     if type(cleaned.personality) == "string" then record.personality = cleaned.personality end
     for _, field in ipairs({ "relationships", "identity_tags" }) do
         if type(cleaned[field]) == "table" then record[field] = cleaned[field] end
@@ -238,7 +243,7 @@ function UtilsCharacter.applyCleanup(record, cleaned)
     if type(cleaned.defining_moments) == "table" and #cleaned.defining_moments > 0 then
         record.defining_moments = cleaned.defining_moments
     end
-    record.needs_cleanup = nil
+    record.needs_cleanup, record.tag_misses, record.background_misses = nil, nil, nil
 end
 
 -- Apply a batch cleanup response to the loaded records, in place. A profile is matched
@@ -269,39 +274,204 @@ function UtilsCharacter.nameWithIdentity(c)
     return c.name .. " (" .. table.concat(parts, "; ") .. ")"
 end
 
--- The last sentence of a background when it is a "currently ..." one, reduced to a form
--- that compares across characters. Returns the key and the text before that sentence.
-local function currentSituation(background)
-    local before, last = (background or ""):match("^(.-)([^%.!?]+[%.!?]?)%s*$")
-    if not last or not last:lower():find("currently", 1, true) then return nil end
-    return last:lower():gsub("^%s*%S+%s+", ""):gsub("%p", ""), (before:gsub("%s+$", ""))
+local ABBREVIATIONS = {}
+for a in ("dr mr mrs ms st prof capt sgt lt jr sr col gen maj cmdr adm rev hon fr mt mme mlle messrs"):gmatch("%a+") do ABBREVIATIONS[a] = true end
+
+-- Split text into sentences. "Dr. Smith" and "J. Smith" do not end one.
+local function splitSentences(text)
+    local sentences, open = {}, ""
+    text = text:gsub("([%.!?]);%s*", "%1 ")   -- merging two texts leaves ".;" between them
+    for piece in (text .. " "):gmatch("(.-[%.!?][\"')]*)%s+") do
+        open = open == "" and piece or open .. " " .. piece
+        local word = piece:match("(%a+)%.$")
+        if not word or (#word > 1 and not ABBREVIATIONS[word:lower()]) then
+            table.insert(sentences, open)
+            open = ""
+        end
+    end
+    local tail = (open .. " " .. (text .. " "):gsub(".*[%.!?][\"')]*%s", "")):gsub("^%s+", ""):gsub("%s+$", "")
+    if tail:find("%w") then table.insert(sentences, tail) end
+    return sentences
 end
 
--- Drop "currently ..." sentences that later sentences have overtaken. The last known
--- situation closes a background, so one further up is a leftover from an earlier page.
-function UtilsCharacter.dropOvertakenSituations(background)
-    local sentences = {}
-    for sentence in (background .. " "):gmatch("(.-[%.!?])%s+") do table.insert(sentences, sentence) end
-    if #sentences < 2 or not background:match("[%.!?]%s*$") then return background end
+-- What is left of a "currently ..." sentence once that statement is taken out, or nil.
+local function withoutCurrently(sentence)
+    local at, stop = sentence:lower():find("%f[%a]currently%f[%A]%s*")
+    if not at then return sentence end
+    local function wordCount(s) return select(2, s:gsub("%S+", "")) end
+    local before, after = sentence:sub(1, at - 1), sentence:sub(stop + 1)
+    -- "is currently the heir" is a status, not a passing situation
+    if before:find("%f[%a][iwa]%a+ $") and after:find("^[Tt]he%s") or after:find("^an?%s") and before ~= "" then
+        return before .. after
+    end
+    if not before:find("%w") then
+        -- "Currently a captain, she was raised by her aunt."
+        local rest = after:match("^[^,]+,%s*(.+)$")
+        return rest and wordCount(rest) >= 4 and rest:sub(1, 1):upper() .. rest:sub(2) or nil
+    end
+    -- cut at the last place before "currently" where a new clause starts
+    for _, boundary in ipairs({ ";", ",?%s+who%f[%A]", ",?%s+but%f[%A]", ",?%s+and%f[%A]", "," }) do
+        local lead, clause = before:match("^(.*%w[%)\"']?)" .. boundary .. "(.*)$")
+        if lead and wordCount(clause) <= 3 and wordCount(lead) >= 4 then return lead .. "." end
+    end
+    return nil
+end
+
+-- Remove "currently ..." statements from a background. They go stale unnoticed, and the
+-- last-seen line already says what somebody was doing.
+function UtilsCharacter.dropPassingSituations(background)
     local kept = {}
-    for i, sentence in ipairs(sentences) do
-        if i == #sentences or not sentence:lower():find("currently", 1, true) then table.insert(kept, sentence) end
+    for _, sentence in ipairs(splitSentences(background)) do
+        local rest = withoutCurrently(sentence)
+        if rest then table.insert(kept, rest) end
     end
     return table.concat(kept, " ")
 end
 
--- Blank out a closing "currently ..." sentence in an incoming background when two other
--- characters already have the same one: it describes the setting, not this person.
-function UtilsCharacter.dropSharedSituation(incoming, characters)
-    local key, before = currentSituation(incoming.background)
-    if not key or before == "" then return end
-    local holders = 0
-    for _, c in ipairs(characters) do
-        if (c.name or ""):lower() ~= incoming.name:lower() and currentSituation(c.background) == key then
-            holders = holders + 1
+-- The first `max` sentences of a text.
+function UtilsCharacter.capSentences(text, max)
+    local sentences = splitSentences(text)
+    if #sentences <= max then return text end
+    return table.concat(sentences, " ", 1, max)
+end
+
+local KEPT_SHARE = 0.5   -- a sentence survives when the new text has half its details
+
+-- "She is waiting for work", "He is held in the tower": an update may end these.
+local function isOngoing(sentence)
+    local low = sentence:lower()
+    for _, verb in ipairs({ "is", "are" }) do
+        for word in low:gmatch("%f[%a]" .. verb .. "%f[%A]%s+(%a+)") do
+            if word:find("ing$") or word == "held" or word == "imprisoned" or word == "still" or word == "now" then return true end
         end
     end
-    if holders >= 2 then incoming.background = before end
+    return false
+end
+
+-- Keep one update from silently losing history: a saved sentence whose details are mostly
+-- gone from the new text is put back where it stood. When the next update leaves it out
+-- as well, it goes; so a correction or a rewording costs one page, not a permanent echo.
+-- misses: set of the sentences put back last time
+-- Returns the text and the new set (nil when empty).
+function UtilsCharacter.guardBackground(saved, new, misses)
+    local text, restored = splitSentences(new), {}
+    for i, sentence in ipairs(splitSentences(saved or "")) do
+        if not isOngoing(sentence) and not (misses and misses[sentence])
+            and UtilsNotes.coverage(sentence, new) < KEPT_SHARE then
+            table.insert(text, math.min(i, #text + 1), sentence)
+            restored[sentence] = true
+        end
+    end
+    return table.concat(text, " "), next(restored) and restored or nil
+end
+
+-- Identity tags after an update. A tag the update leaves out goes only when the next
+-- update leaves it out too: one page often shows just one side of a person.
+-- misses: set of lowercased tags the previous update left out
+-- Returns the new list and the new set (nil when empty).
+function UtilsCharacter.mergeTags(saved, new, misses)
+    if type(new) ~= "table" or #new == 0 then return saved, misses end
+    local tags, missed = {}, {}
+    for _, tag in ipairs(new) do table.insert(tags, tag) end
+    local function isCovered(tag)
+        for _, t in ipairs(new) do if UtilsNotes.coverage(tag, t) == 1 then return true end end
+        return false
+    end
+    for _, tag in ipairs(saved or {}) do
+        local low = tag:lower()
+        if not isCovered(tag) and not (misses and misses[low]) then
+            table.insert(tags, tag)
+            missed[low] = true
+        end
+    end
+    return tags, next(missed) and missed or nil
+end
+
+local MAX_EVENTS = 8
+
+-- Add what somebody did on a page to their recent events, kept in page order (pages can
+-- arrive late). One event per page; the oldest drop off.
+function UtilsCharacter.addEvent(events, text, page)
+    text = (text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if not text:find("%w") then return events end
+    events = UtilsCharacter.unionEvents(events, page and { { text = text, page = page } })
+    if not page then   -- no number to sort by, but it has only just happened
+        events = events or {}
+        table.insert(events, { text = text })
+        if #events > MAX_EVENTS then table.remove(events, 1) end
+    end
+    return events
+end
+
+-- Combine two event lists; for the same page the second list wins.
+function UtilsCharacter.unionEvents(a, b)
+    local list, by_page = {}, {}
+    for _, events in ipairs({ a or {}, b or {} }) do
+        for _, e in ipairs(events) do
+            local at = e.page and by_page[e.page]
+            if at then list[at] = e
+            else
+                table.insert(list, e)
+                if e.page then by_page[e.page] = #list end
+            end
+        end
+    end
+    -- insertion sort: stable, and an event whose page is unknown stays the oldest
+    for i = 2, #list do
+        local e, j = list[i], i - 1
+        while j > 0 and (list[j].page or 0) > (e.page or 0) do list[j + 1], j = list[j], j - 1 end
+        list[j + 1] = e
+    end
+    while #list > MAX_EVENTS do table.remove(list, 1) end
+    return #list > 0 and list or nil
+end
+
+-- "Last seen p.126: Was found unconscious", or nil when no event is recorded.
+function UtilsCharacter.lastSeenText(c)
+    local e = c.recent_events and c.recent_events[#c.recent_events]
+    if not e then return nil end
+    return "Last seen" .. (e.page and " p." .. e.page or "") .. ": " .. e.text
+end
+
+local LEAD_MIN_PAGES  = 30     -- recorded pages of the book before anyone is called the lead
+local MANY_PAGES      = 15     -- a character on this many pages is clearly not incidental
+local LEAD_SHARE      = 0.5    -- of all recorded pages: a lead by that alone
+local CO_LEAD_SHARE   = 0.25   -- a book with several leads: this share of all pages ...
+local CO_LEAD_OF_MOST = 0.6    -- ... and this share of the most-seen character's pages
+
+-- Set roles that page counts settle: who the book follows, and that nobody seen often
+-- stays "minor". Early pages can mislead (a prologue, a first chapter's cast), so a
+-- "protagonist" given here (role_counted) is worked out afresh each time. A role from the
+-- model is never lowered; an antagonist or a role the reader chose is left alone.
+local RAISABLE = { [""] = true, unknown = true, minor = true, supporting = true }
+function UtilsCharacter.settleRoles(characters)
+    local pages, total, most = {}, 0, 0
+    for _, c in ipairs(characters) do
+        most = math.max(most, #(c.seen_pages or {}))
+        for _, p in ipairs(c.seen_pages or {}) do
+            if not pages[p] then pages[p], total = true, total + 1 end
+        end
+    end
+    for _, c in ipairs(characters) do
+        if c.role_counted and c.role ~= "protagonist" then c.role_counted = nil end
+        if (RAISABLE[c.role or ""] or c.role_counted) and not c.role_chosen then
+            local n = #(c.seen_pages or {})
+            local leads = total >= LEAD_MIN_PAGES and n >= MANY_PAGES and (n >= total * LEAD_SHARE
+                or n >= total * CO_LEAD_SHARE and n >= most * CO_LEAD_OF_MOST)
+            if leads then c.role, c.role_counted = "protagonist", true
+            elseif c.role_counted then c.role, c.role_counted = "supporting", nil
+            elseif c.role == "minor" and n >= MANY_PAGES then c.role = "supporting" end
+        end
+    end
+end
+
+-- The role to take from a response. "protagonist" from a single page is a guess, so it
+-- counts only for someone already seen often, compared with the most-seen character.
+function UtilsCharacter.checkedRole(role, record, characters)
+    if role ~= "protagonist" then return role end
+    local n, most = #(record.seen_pages or {}), 0
+    for _, c in ipairs(characters) do most = math.max(most, #(c.seen_pages or {})) end
+    return n >= MANY_PAGES and n >= most * LEAD_SHARE and role or "supporting"
 end
 
 -- Split records into "Unnamed ..." placeholders and named characters.
@@ -550,6 +720,7 @@ function UtilsCharacter.deduplicateIncoming(chars, distinct_pairs, known_names)
                             and b.personality and b.personality ~= "" then
                             a.personality = b.personality
                         end
+                        if (a.event or "") == "" then a.event = b.event end
                         -- Keep the dropped name as an alias so the collapse is
                         -- never silently lossy — it still underlines and still
                         -- matches on later extractions.
@@ -634,6 +805,12 @@ function UtilsCharacter.formatText(c)
         table.insert(lines, c.background)
     end
 
+    local last_seen = UtilsCharacter.lastSeenText(c)
+    if last_seen then
+        table.insert(lines, "")
+        table.insert(lines, last_seen)
+    end
+
     if c.defining_moments and #c.defining_moments > 0 then
         table.insert(lines, "")
         table.insert(lines, "DEFINING MOMENTS")
@@ -679,7 +856,7 @@ function UtilsCharacter.formatText(c)
     local display_page = c.last_seen_page or c.source_page
     if display_page then
         table.insert(lines, "")
-        table.insert(lines, "LAST SEEN")
+        table.insert(lines, "LAST UPDATED")
         table.insert(lines, "Page " .. display_page)
     end
 
@@ -839,6 +1016,10 @@ function UtilsCharacter.formatHTML(char, portrait_path, container_w, opts)
         p[#p+1] = '<div class="section"><div class="label">Background</div><p>'
             .. linkify(char.background) .. '</p></div>'
     end
+    local last_seen = UtilsCharacter.lastSeenText(char)
+    if last_seen then
+        p[#p+1] = '<p style="margin-top:8px;font-style:italic;">' .. linkify(last_seen) .. '</p>'
+    end
     if char.defining_moments and #char.defining_moments > 0 then
         local items = {}
         for _, m in ipairs(char.defining_moments) do
@@ -896,10 +1077,40 @@ function UtilsCharacter.formatHTML(char, portrait_path, container_w, opts)
     end
     local display_page = char.last_seen_page or char.source_page
     if display_page then
-        p[#p+1] = '<p class="foot">Last seen: page ' .. tostring(display_page) .. '</p>'
+        p[#p+1] = '<p class="foot">Last updated: page ' .. tostring(display_page) .. '</p>'
     end
 
     return css, table.concat(p)
+end
+
+-- Words in placeholder names ("Unnamed Man with Red Beard") that say nothing about who
+-- is on the page; matching them would send that profile with almost every request.
+local GENERIC_NAME_WORDS = { unnamed = true, with = true, from = true }
+
+-- Returns true if character c is mentioned in text_lower.
+-- Checks full name, aliases, and individual name tokens (≥4 chars) with word boundaries,
+-- so "Marino" matches a page that says "Marino" even when the full name is "Helena Marino".
+function UtilsCharacter.isInText(c, text_lower)
+    local function wordFind(pattern)
+        local pos = 1
+        while true do
+            local si, ei = text_lower:find(pattern, pos, true)
+            if not si then return false end
+            local before = si > 1           and text_lower:sub(si-1, si-1) or " "
+            local after  = ei < #text_lower and text_lower:sub(ei+1, ei+1) or " "
+            if not before:match("[%a%d_%-]") and not after:match("[%a%d_%-]") then return true end
+            pos = si + 1
+        end
+    end
+    local name_lower = (c.name or ""):lower()
+    if wordFind(name_lower) then return true end
+    for _, alias in ipairs(c.aliases or {}) do
+        if alias ~= "" and wordFind(alias:lower()) then return true end
+    end
+    for token in name_lower:gmatch("%S+") do
+        if #token >= 4 and not GENERIC_NAME_WORDS[token] and wordFind(token) then return true end
+    end
+    return false
 end
 
 return UtilsCharacter

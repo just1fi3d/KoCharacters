@@ -98,7 +98,7 @@ function UIShared.callApi(plugin, fn, working_msg)
         return nil
     end
     if r2 then
-        plugin:showMsg("Gemini error:\n" .. tostring(r2), 8)
+        plugin:showMsg("AI error:\n" .. tostring(r2), 8)
         return nil
     end
     return r1, r3, r4

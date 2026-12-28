@@ -19,36 +19,6 @@ local UtilsNotes     = require("utils_notes")
 local Extraction = {}
 Extraction.__index = Extraction
 
--- Words in placeholder names ("Unnamed Man with Red Beard") that say nothing about who
--- is on the page; matching them would send that profile with almost every request.
-local GENERIC_NAME_WORDS = { unnamed = true, with = true, from = true }
-
--- Returns true if character c is mentioned in text_lower.
--- Checks full name, aliases, and individual name tokens (≥4 chars) with word boundaries,
--- so "Marino" matches a page that says "Marino" even when the full name is "Helena Marino".
-local function charInText(c, text_lower)
-    local function wordFind(pattern)
-        local pos = 1
-        while true do
-            local si, ei = text_lower:find(pattern, pos, true)
-            if not si then return false end
-            local before = si > 1           and text_lower:sub(si-1, si-1) or " "
-            local after  = ei < #text_lower and text_lower:sub(ei+1, ei+1) or " "
-            if not before:match("[%a%d_%-]") and not after:match("[%a%d_%-]") then return true end
-            pos = si + 1
-        end
-    end
-    local name_lower = (c.name or ""):lower()
-    if wordFind(name_lower) then return true end
-    for _, alias in ipairs(c.aliases or {}) do
-        if alias ~= "" and wordFind(alias:lower()) then return true end
-    end
-    for token in name_lower:gmatch("%S+") do
-        if #token >= 4 and not GENERIC_NAME_WORDS[token] and wordFind(token) then return true end
-    end
-    return false
-end
-
 -- Returns true if the screensaver is currently up (device asleep/suspended showing
 -- the cover). KOReader sets this global flag while the screensaver widget is shown.
 -- Toasts must not repaint over it: a plugged-in device stays awake enough to keep
@@ -62,8 +32,8 @@ end
 -- deps:
 --   db            (value)    — DBCharacter instance
 --   ui            (value)    — plugin's self.ui (live reference; .document/.view populated later)
---   get_api_key              (function) — returns current Gemini API key string
---   get_model                (function) — returns current Gemini model ID string
+--   get_api_key              (function) — returns the API key for the current model
+--   get_model                (function) — returns the current model ID string
 --   get_prompt               (function) — returns current extraction prompt string
 --   get_codex_update_prompt  (function) — returns current codex update prompt string
 --   get_book_id   (function) — returns current book ID or nil
@@ -521,7 +491,7 @@ function Extraction:_buildSkipLists(book_id, text_lower)
     local char_names = {}
     for _, c in ipairs(self.db:load(book_id)) do
         char_names[(c.name or ""):lower()] = true
-        if charInText(c, text_lower) then table.insert(chars_in_text, c)
+        if UtilsCharacter.isInText(c, text_lower) then table.insert(chars_in_text, c)
         else table.insert(skip_names, UtilsCharacter.nameWithIdentity(c)) end
     end
     for _, e in ipairs(self.db_codex:load(book_id)) do
@@ -533,6 +503,21 @@ function Extraction:_buildSkipLists(book_id, text_lower)
 end
 
 -- Advance the queue after a job; multi-page (backfill) jobs pause first.
+-- The key or account does not work. Keep every waiting page for later, stop the queue,
+-- and tell the reader, once until a request succeeds again.
+function Extraction:_haltOnAccountError(book_id, err)
+    for _, job in ipairs(self._extract_queue) do
+        local db = (job.type == "character" and self.db) or (job.type == "codex" and self.db_codex)
+        for _, p in ipairs(db and jobPages(job) or {}) do db:markPagePending(book_id, p) end
+    end
+    self._extract_queue = {}
+    self._append_log(book_id, "Auto-extract stopped, pages kept for later: " .. tostring(err):sub(1, 160))
+    if self._account_error_shown or isScreenSaverActive() then return end
+    self._account_error_shown = true
+    self._show_msg("KoCharacters: the AI service refused the request. Pages will be kept until this is fixed.\n\n"
+        .. tostring(err):sub(1, 200), 10)
+end
+
 function Extraction:_finishJob(job)
     if job.batch and #self._extract_queue > 0 then
         local self_ref = self
@@ -556,10 +541,7 @@ end
 -- resp_file (the caller parses and removes it), or on_timeout() with both files gone.
 function Extraction:_launchRequest(client, req_file, resp_file, timeout, on_response, on_timeout)
     self._curl_req_file, self._curl_resp_file = req_file, resp_file
-    local plugin_dir = debug.getinfo(1, "S").source:sub(2):match("(.+/)")
-    os.execute(string.format(
-        'cd /mnt/us/koreader && ./luajit "%s" "%s" "%s" "%s" >/dev/null 2>&1 &',
-        plugin_dir .. "async_request.lua", req_file, client:asyncExtractUrl(), resp_file))
+    client:launchAsync(req_file, resp_file)
 
     local started = os.time()
     local function poll()
@@ -694,7 +676,11 @@ function Extraction:_processCharacterJob(job, book_id)
             logger.warn("KoCharacters: async api_err page=" .. tostring(page_ref) .. ": " .. tostring(api_err))
             local is_retryable = GeminiClient.isRetryableError(api_err)
             local err_str = tostring(api_err):sub(1, 120)
-            if is_retryable then
+            if GeminiClient.isAccountError(api_err) then
+                markPending()
+                self_ref:_haltOnAccountError(book_ref, api_err)
+                self_ref:_finishJob(job)
+            elseif is_retryable then
                 local retries = (job.retries or 0)
                 if retries < 2 then
                     local delay = 8 * (2 ^ retries)
@@ -716,6 +702,7 @@ function Extraction:_processCharacterJob(job, book_id)
             return
         end
 
+        self_ref._account_error_shown = nil
         if usage then self_ref._record_usage(usage) end
         if book_context and book_context ~= "" then
             self_ref.db:saveBookContext(book_ref, book_context)
@@ -802,7 +789,7 @@ function Extraction:_processUnnamedJob(job, book_id)
         if err then
             logger.warn("KoCharacters: unnamed check failed: " .. tostring(err))
             -- A permanent error would otherwise repeat on every page
-            return done(not GeminiClient.isRetryableError(err))
+            return done(not GeminiClient.isRetryableError(err) and not GeminiClient.isAccountError(err))
         end
         if usage then self._record_usage(usage) end
         -- Don't draw a dialog over the screensaver; ask again after the next page
@@ -927,7 +914,11 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
         if api_err then
             local is_retryable = GeminiClient.isRetryableError(api_err)
             local err_str = tostring(api_err):sub(1, 120)
-            if is_retryable then
+            if GeminiClient.isAccountError(api_err) then
+                markCodexPending()
+                self_ref:_haltOnAccountError(book_id, api_err)
+                if on_done then on_done() end
+            elseif is_retryable then
                 local r = retries or 0
                 if r < 2 then
                     local delay = 8 * (2 ^ r)
@@ -1115,7 +1106,7 @@ function Extraction:onExtractCurrentPage()
 
     local api_key = self._get_api_key()
     if api_key == "" then
-        self._show_msg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        self._show_msg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -1140,7 +1131,7 @@ function Extraction:onExtractCurrentPage()
         logger.info("KoCharacters: page text length=" .. #page_text .. " preview=" .. page_text:sub(1,150))
 
         local working_msg = InfoMessage:new{
-            text = "Contacting Gemini AI...\nThis may take a few seconds."
+            text = "Contacting the AI...\nThis may take a few seconds."
         }
         UIManager:show(working_msg)
         UIManager:forceRePaint()
@@ -1170,7 +1161,7 @@ function Extraction:onExtractCurrentPage()
         end
         if err then
             logger.warn("KoCharacters: API error: " .. tostring(err))
-            self_ref._show_msg("Gemini error:\n" .. tostring(err), 8)
+            self_ref._show_msg("AI error:\n" .. tostring(err), 8)
             return
         end
         if not characters or #characters == 0 then
@@ -1215,7 +1206,7 @@ function Extraction:onScanChapter()
 
     local api_key = self._get_api_key()
     if api_key == "" then
-        self._show_msg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        self._show_msg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -1256,7 +1247,7 @@ function Extraction:onScanSpecificChapter()
 
     local api_key = self._get_api_key()
     if api_key == "" then
-        self._show_msg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        self._show_msg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 

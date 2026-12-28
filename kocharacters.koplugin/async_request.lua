@@ -6,8 +6,9 @@
 -- does: cd /mnt/us/koreader && ./luajit <this_file> req_file url resp_file
 --
 -- arg[1] = path to request body JSON file
--- arg[2] = full Gemini API URL (including ?key=...)
+-- arg[2] = full API URL
 -- arg[3] = path to write raw HTTP response body
+-- arg[4...] = extra request headers, each as "name: value"
 
 local req_file  = arg[1]
 local url       = arg[2]
@@ -45,15 +46,21 @@ if not rf then os.exit(1) end
 local request_body = rf:read("*a")
 rf:close()
 
+local headers = {
+    ["Content-Type"]   = "application/json",
+    ["Content-Length"] = tostring(#request_body),
+}
+for i = 4, #arg do
+    local name, value = arg[i]:match("^([%w-]+): (.+)$")
+    if name then headers[name] = value end
+end
+
 -- Perform the blocking HTTPS POST (blocking is fine; we are a subprocess)
 local response_body = {}
 local ok, status = https.request({
     url    = url,
     method = "POST",
-    headers = {
-        ["Content-Type"]   = "application/json",
-        ["Content-Length"] = tostring(#request_body),
-    },
+    headers = headers,
     source = ltn12.source.string(request_body),
     sink   = ltn12.sink.table(response_body),
 })
@@ -64,6 +71,11 @@ if not wf then os.exit(1) end
 if not ok then
     write_error(resp_file, tostring(status))
 else
-    wf:write(table.concat(response_body))
+    local body = table.concat(response_body)
+    -- A gateway's HTML error page says nothing useful, but its status does
+    if status ~= 200 and not body:find("^%s*{") then
+        body = '{"error":{"code":' .. (tonumber(status) or 0) .. ',"message":"The server sent no usable reply"}}'
+    end
+    wf:write(body)
 end
 wf:close()

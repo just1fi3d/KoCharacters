@@ -451,7 +451,8 @@ end
 
 -- Key for Gemini text calls (character extraction, cleanup, etc.)
 function KoCharacters:getApiKey()
-    return G_reader_settings:readSetting("kocharacters_extraction_api_key") or ""
+    local provider = GeminiClient.providerFor(self:getGeminiModel())
+    return G_reader_settings:readSetting(provider.key_setting) or ""
 end
 
 -- Key for Imagen image generation
@@ -744,13 +745,7 @@ function KoCharacters:onTrackInCodex(word)
         return
     end
 
-    local url        = client:asyncExtractUrl()
-    local plugin_dir = debug.getinfo(1, "S").source:sub(2):match("(.+/)")
-    local helper     = plugin_dir .. "async_request.lua"
-    local lua_cmd    = string.format(
-        'cd /mnt/us/koreader && ./luajit "%s" "%s" "%s" "%s" >/dev/null 2>&1 &',
-        helper, req_file, url, resp_file)
-    os.execute(lua_cmd)
+    client:launchAsync(req_file, resp_file)
 
     self.extraction:showScanIndicator()
 

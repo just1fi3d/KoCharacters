@@ -160,17 +160,8 @@ end
 -- never taken from, or lost to, a response.
 local SYNTHESIS_FIELDS = {
     occupation = "string", physical_description = "string", personality = "string",
-    background = "string", identity_tags = "table",
+    background = "string",
 }
-
--- A "minor" character recorded on this many pages is clearly not incidental.
-local SUPPORTING_AFTER_PAGES = 15
-
-local function promoteFrequentCharacter(c)
-    if c.role == "minor" and #(c.seen_pages or {}) >= SUPPORTING_AFTER_PAGES then
-        c.role = "supporting"
-    end
-end
 
 -- Returns a taken(lower_alias) predicate: true when the alias is the name or alias
 -- of a character other than `owner`.
@@ -213,7 +204,6 @@ function CharacterDB:merge(book_md5, new_characters, page_num)
     local pending_aliases = {}
     for _, c in ipairs(new_characters) do
         if type(c.name) == "string" and c.name ~= "" then
-            UtilsCharacter.dropSharedSituation(c, existing)
             local idx = name_to_idx[c.name:lower()] or placeholderFor(existing, c)
             local record
             if idx then
@@ -222,8 +212,23 @@ function CharacterDB:merge(book_md5, new_characters, page_num)
                     record.name = c.name
                     name_to_idx[c.name:lower()] = idx
                 end
+                local saved_background = record.background
                 UtilsShared.overlayFields(record, c, SYNTHESIS_FIELDS)
-                record.role             = UtilsCharacter.mergeRole(record.role, c.role)
+                if record.background then
+                    local saved = UtilsCharacter.dropPassingSituations(saved_background or "")
+                    if record.background ~= saved_background then
+                        record.background, record.background_misses =
+                            UtilsCharacter.guardBackground(saved, record.background, record.background_misses)
+                    elseif saved ~= "" then
+                        record.background = saved
+                    end
+                end
+                record.identity_tags, record.tag_misses =
+                    UtilsCharacter.mergeTags(record.identity_tags, c.identity_tags, record.tag_misses)
+                if not record.role_chosen then
+                    record.role = UtilsCharacter.mergeRole(record.role,
+                        UtilsCharacter.checkedRole(c.role, record, existing))
+                end
                 record.relationships    = UtilsShared.mergeRelations(record.relationships, c.relationships)
                 record.defining_moments = UtilsShared.unionArrays(record.defining_moments, c.defining_moments)
                 if not record.first_appearance_quote or record.first_appearance_quote == "" then
@@ -235,7 +240,8 @@ function CharacterDB:merge(book_md5, new_characters, page_num)
             else
                 record = {}
                 for k, v in pairs(c) do record[k] = v end
-                record.new_notes, record.seen_notes, record.notes_chapter = nil, nil, nil
+                record.new_notes, record.seen_notes, record.notes_chapter, record.event = nil, nil, nil, nil
+                record.role      = UtilsCharacter.checkedRole(c.role, {}, existing)
                 record.id        = generateId()
                 record.aliases   = {}
                 record.obs_notes = nil
@@ -247,7 +253,7 @@ function CharacterDB:merge(book_md5, new_characters, page_num)
             end
             record.seen_pages = UtilsShared.addSeenPage(record.seen_pages, page_num)
             applyNotes(record, c, page_num, idx ~= nil)
-            promoteFrequentCharacter(record)
+            record.recent_events = UtilsCharacter.addEvent(record.recent_events, c.event, page_num)
             local aliases = {}
             for _, a in ipairs(c.aliases or {}) do
                 if not UtilsCharacter.isUnnamedPlaceholder(a:lower()) then table.insert(aliases, a) end
@@ -265,6 +271,7 @@ function CharacterDB:merge(book_md5, new_characters, page_num)
     end
 
     if changed then
+        UtilsCharacter.settleRoles(existing)
         normalizeRelationships(existing)
         self:save(book_md5, existing)
     end
@@ -361,10 +368,17 @@ function CharacterDB:mergeCharacters(book_md5, source_name, target_name)
     target.defining_moments       = merged_moments
     target.seen_pages             = merged_seen
     target.relationships          = merged_rels
-    target.role                   = UtilsCharacter.mergeRole(target.role, source.role) or "unknown"
+    if not target.role_chosen then
+        -- stays a counted role only if neither record was called a protagonist by the model
+        local function given(c) return c.role == "protagonist" and not c.role_counted end
+        local counted = (target.role_counted or source.role_counted) and not given(target) and not given(source)
+        target.role = UtilsCharacter.mergeRole(target.role, source.role) or "unknown"
+        target.role_counted = counted or nil
+    end
     target.first_appearance_quote = quote
     target.user_notes             = merged_notes
     target.obs_notes              = UtilsNotes.union(target.obs_notes, source.obs_notes)
+    target.recent_events          = UtilsCharacter.unionEvents(source.recent_events, target.recent_events)
     target.first_seen_page        = math.min(target.first_seen_page or math.huge, source.first_seen_page or math.huge)
     if target.first_seen_page == math.huge then target.first_seen_page = nil end
     target.last_seen_page         = math.max(target.last_seen_page or 0, source.last_seen_page or 0)
@@ -372,9 +386,9 @@ function CharacterDB:mergeCharacters(book_md5, source_name, target_name)
     target.needs_cleanup          = true
     target.unlocked               = target.unlocked or source.unlocked
     if not target.occupation or target.occupation == "" then target.occupation = source.occupation end
-    promoteFrequentCharacter(target)
 
     table.remove(characters, source_idx)
+    UtilsCharacter.settleRoles(characters)
     local ok, err = self:save(book_md5, characters)
     if not ok then
         logger.warn("KoCharacters: mergeCharacters save failed: " .. tostring(err))
@@ -421,17 +435,23 @@ function CharacterDB:enrichCharacter(book_md5, existing_name, extra, page_num, b
             c.identity_tags        = merged_tags
             c.physical_description = mergeText(c.physical_description, extra.physical_description)
             c.personality          = mergeText(c.personality,          extra.personality)
-            c.background           = mergeText(c.background,           extra.background)
+            -- each side on its own: joined text without a full stop would read as one sentence
+            local lasting          = mergeText(UtilsCharacter.dropPassingSituations(c.background or ""),
+                                               UtilsCharacter.dropPassingSituations(extra.background or ""))
+            c.background           = lasting ~= "" and lasting or mergeText(c.background, extra.background)
             c.defining_moments     = merged_moments
             c.relationships        = merged_rels
-            c.role                 = UtilsCharacter.mergeRole(c.role, extra.role)
+            if not c.role_chosen then
+                c.role = UtilsCharacter.mergeRole(c.role, UtilsCharacter.checkedRole(extra.role, c, characters))
+            end
             if (not c.first_appearance_quote or c.first_appearance_quote == "") and extra.first_appearance_quote then
                 c.first_appearance_quote = extra.first_appearance_quote
             end
             if page_num then c.last_seen_page = page_num end
             c.seen_pages    = UtilsShared.addSeenPage(c.seen_pages, page_num)
             applyNotes(c, extra, page_num, false)
-            promoteFrequentCharacter(c)
+            c.recent_events = UtilsCharacter.addEvent(c.recent_events, extra.event, page_num)
+            UtilsCharacter.settleRoles(characters)
             c.needs_cleanup = true
 
             local ok, err = self:save(book_md5, characters)
@@ -566,11 +586,13 @@ end
 
 -- Called when the book is repaginated and stored page numbers no longer line up.
 -- Drops unconfirmed observation notes (rescanning the same scene at a new page number
--- would otherwise count as a second sighting) and the unnamed-check chapter marker.
+-- would otherwise count as a second sighting), the pages of recent events, and the
+-- unnamed-check chapter marker.
 function CharacterDB:clearPageAnchors(book_md5)
     os.remove(self:unnamedCheckPath(book_md5))
     local characters, changed = self:load(book_md5), false
     for _, c in ipairs(characters) do
+        for _, e in ipairs(c.recent_events or {}) do e.page, changed = nil, true end
         if c.obs_notes then
             local kept = {}
             for _, n in ipairs(c.obs_notes) do if n.confirmed then table.insert(kept, n) end end

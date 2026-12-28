@@ -315,7 +315,7 @@ function UICharacter.onEditCharacter(plugin, book_id, char, refresh_browser_fn, 
                         table.insert(role_items, {
                             text     = role,
                             callback = function()
-                                char.role = role; save()
+                                char.role, char.role_chosen, char.role_counted = role, true, nil; save()
                                 UIManager:close(role_menu)
                                 after_save()
                             end,
@@ -347,7 +347,7 @@ function UICharacter.onEditCharacter(plugin, book_id, char, refresh_browser_fn, 
                             local s = a:match("^%s*(.-)%s*$")
                             if s ~= "" then table.insert(t, s) end
                         end
-                        char.identity_tags = t; save(); after_save()
+                        char.identity_tags, char.tag_misses = t, nil; save(); after_save()
                     end)
                 end,
             },
@@ -355,7 +355,7 @@ function UICharacter.onEditCharacter(plugin, book_id, char, refresh_browser_fn, 
                 text     = "Background",
                 callback = function()
                     editTextField("Background", char.background, true, function(val)
-                        char.background = val ~= "" and val or nil; save(); after_save()
+                        char.background, char.background_misses = val ~= "" and val or nil, nil; save(); after_save()
                     end)
                 end,
             },
@@ -950,7 +950,7 @@ function UICharacter.onCleanupAllCharacters(plugin)
     end
 
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -1054,7 +1054,7 @@ function UICharacter.onMergeDetection(plugin)
     if not book_id then return end
 
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -1248,7 +1248,7 @@ end
 
 function UICharacter.onReanalyzeCharacter(plugin, book_id, char)
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -1316,7 +1316,7 @@ end
 
 function UICharacter.onCleanCharacter(plugin, book_id, char_name)
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -1448,7 +1448,7 @@ function UICharacter.onPropagateCrossReferences(plugin)
         return
     end
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -1532,7 +1532,7 @@ end
 
 function UICharacter.onViewRelationshipMap(plugin)
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 

@@ -751,7 +751,7 @@ end
 
 function UICodex.onCleanupEntry(plugin, book_id, entry, refresh_browser_fn)
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -772,7 +772,7 @@ function UICodex.onCleanupEntry(plugin, book_id, entry, refresh_browser_fn)
         return
     end
     if err then
-        plugin:showMsg("Gemini error:\n" .. tostring(err), 8)
+        plugin:showMsg("AI error:\n" .. tostring(err), 8)
         return
     end
 
@@ -812,7 +812,7 @@ function UICodex.onCleanupAllEntries(plugin)
     end
 
     if plugin:getApiKey() == "" then
-        plugin:showMsg("No Gemini API key set.\nGo to KoCharacters > Settings.")
+        plugin:showMsg("No API key set for the chosen model.\nGo to KoCharacters > Settings > AI Settings.")
         return
     end
 
@@ -855,7 +855,7 @@ function UICodex.onCleanupAllEntries(plugin)
             return
         end
         if err then
-            plugin:showMsg("Gemini error:\n" .. tostring(err), 8)
+            plugin:showMsg("AI error:\n" .. tostring(err), 8)
             return
         end
 
@@ -890,7 +890,7 @@ function UICodex.onCleanupAllEntries(plugin)
     end
 
     UIManager:show(ConfirmBox:new{
-        text        = "Clean up all " .. total .. " codex entr" .. (total == 1 and "y" or "ies") .. "?\nThis will deduplicate and tidy text fields via Gemini.",
+        text        = "Clean up all " .. total .. " codex entr" .. (total == 1 and "y" or "ies") .. "?\nThis will deduplicate and tidy text fields with AI.",
         ok_text     = "Clean up",
         ok_callback = function() step() end,
     })

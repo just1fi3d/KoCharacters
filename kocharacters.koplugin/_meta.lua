@@ -1,6 +1,6 @@
 return {
     name = "kocharacters",
     fullname = "KoCharacters",
-    description = "Extract and track character profiles from your book using Gemini AI",
-    version = "1.4.69",
+    description = "Extract and track character profiles from your book using Gemini or Claude",
+    version = "1.4.70",
 }

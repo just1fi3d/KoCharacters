@@ -40,6 +40,15 @@ local function detailWords(text)
     return words, count
 end
 
+-- Share (0 to 1) of the details in text a that text b also gives.
+function UtilsNotes.coverage(a, b)
+    local wa, na = detailWords(a)
+    if na == 0 then return 1 end
+    local wb, shared = detailWords(b), 0
+    for w in pairs(wa) do if wb[w] then shared = shared + 1 end end
+    return shared / na
+end
+
 -- True when two note texts are near-identical wordings of the same observation.
 local function sameObservation(a, b)
     local wa, na = detailWords(a)

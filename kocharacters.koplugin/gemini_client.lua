@@ -1,5 +1,6 @@
 -- gemini_client.lua
--- Handles all communication with the Google Gemini API
+-- Handles all communication with the AI provider of the chosen model (Google Gemini or
+-- Anthropic Claude). One model serves characters and codex alike.
 
 local json  = require("dkjson")
 local https = require("ssl.https")
@@ -12,10 +13,13 @@ local GeminiClient = {}
 GeminiClient.__index = GeminiClient
 
 local API_MODELS_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
+local ANTHROPIC_URL   = "https://api.anthropic.com/v1/messages"
 
 -- thinking: "budget" = Gemini 2.5 models use thinkingBudget (integer tokens)
 --           "level"  = Gemini 3.x models use thinkingLevel ("low" etc.)
+--           "effort" = Claude models; always the "low" effort level
 --           false    = no thinking support; thinkingConfig omitted
+-- provider: "anthropic" for Claude models; Gemini when absent
 GeminiClient.MODELS = {
     {
         id           = "gemini-3.5-flash-lite",
@@ -87,6 +91,17 @@ GeminiClient.MODELS = {
         preview      = true,
         thinking     = "level",
     },
+    {
+        id           = "claude-haiku-5-5",
+        name         = "Claude Haiku 5.5",
+        description  = "Anthropic's small, fast model. Needs an Anthropic API key (platform.claude.com) with credit; there is no free tier. The thinking budget setting does not apply to it.",
+        input_price  = 0.10,
+        output_price = 0.50,
+        free_tier    = false,
+        preview      = false,
+        thinking     = "effort",
+        provider     = "anthropic",
+    },
 }
 GeminiClient.DEFAULT_MODEL = GeminiClient.MODELS[1].id
 
@@ -123,13 +138,17 @@ end
 
 -- Extract token usage from a parsed Gemini response
 local function extractUsage(parsed)
-    local m = parsed and parsed.usageMetadata
-    if not m then return nil end
-    return {
-        prompt_tokens = m.promptTokenCount    or 0,
-        output_tokens = m.candidatesTokenCount or 0,
-        total_tokens  = m.totalTokenCount      or 0,
-    }
+    local m, u = parsed.usageMetadata, parsed.usage
+    if m then
+        return {
+            prompt_tokens = m.promptTokenCount     or 0,
+            output_tokens = m.candidatesTokenCount or 0,
+            total_tokens  = m.totalTokenCount      or 0,
+        }
+    elseif u then
+        local input, output = u.input_tokens or 0, u.output_tokens or 0
+        return { prompt_tokens = input, output_tokens = output, total_tokens = input + output }
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -155,11 +174,15 @@ local RULE_PHYSICAL = [[
     Do not infer looks from personality or actions, and do not put behaviour, mood, or a momentary pose or expression here (a lasting stoop, limp, or bearing belongs). Leave out states that will pass (fresh wounds, bruises, dirt, tiredness, blood).]]
 
 local RULE_BACKGROUND = [[
-- For background: a compact biography: origin and backstory first, then the key turns of their story so far, ending with ONE sentence on their last known situation if the book gives one particular to them. At most 5 sentences (~110 words). Preserve the meaning of the existing origin and backstory (compress if needed, never drop it).
-    When the passage reveals new history, or clearly establishes a lasting change in where they live or are held, position, allegiance, or condition (not a room they are passing through), you MUST work it in: write a new last sentence, and keep the old one as a key turn if it still matters. If the passage does not clearly establish such a change, leave the last sentence as it is. Do not guess: if someone escapes and the text does not say where they went, write that they escaped.
-    Write the last sentence so it stays true if the character is not seen again for a hundred pages: "She came to the capital to stand trial", not "She is currently walking to the courthouse". Avoid "currently", "now", and "at this point". What they happen to be doing in this scene is not their situation. Never end with a sentence that would fit the rest of the cast equally well ("She is staying at the castle with the others"); leave it out instead. Most passages change nobody's situation.
+- For background: a compact biography: origin and backstory first, then the key turns of their story so far. At most 5 sentences (~110 words). Preserve the meaning of the existing origin and backstory (compress if needed, never drop it).
+    "recent_events" in an existing profile lists what this person did or went through on earlier pages. Use it to see what has mattered over several pages, not only in this passage. When background is empty and there are three or more recent events, counting this passage, write one, even if this passage adds nothing: who this person is first, then the one or two events that mattered most. Do not copy the list out; the reader sees the latest event separately, and small daily actions never belong here.
+    When the passage reveals new history, or clearly establishes a lasting change in where they live or are held, position, allegiance, or condition (not a room they are passing through), you MUST work it in. When this passage or recent_events show that something background describes as going on is over, say how it ended. Do not guess: if someone escapes and the text does not say where they went, write that they escaped.
+    Write every sentence so it stays true if the character is not seen again for a hundred pages: "She came to the capital to stand trial", not "She is walking to the courthouse". Never write "currently"; what they are doing in this scene goes in event. Leave out a sentence that would fit the rest of the cast equally well ("She is staying at the castle with the others"). Most passages add nothing to anybody's background.
     A death always goes in, however it is shown: if the passage mentions someone's corpse, body, or funeral, they are dead, and the last sentence must say so ("She died in the fire").
     Never invent backstory, and never record goals, fears, or personality here. Use an empty string if nothing is known.]]
+
+local RULE_EVENT = [[
+- For event: the most important thing this person did or went through in this passage, as one past-tense sentence of under 20 words that names the other people involved ("Refused the captain's offer and walked out"). It must happen in the passage itself, to this person: use an empty string when they are only mentioned, remembered, or talked about.]]
 
 local RULE_RELATIONSHIPS = [[
 - For relationships: format each entry as "Name (relationship type)", one entry per person, using the exact name from the existing profiles ("Amanda Clarke (ally)", never "Amanda (ally)"). The label says what the OTHER person is to this character: in Tom's profile, "Mary (aunt)" means Mary is Tom's aunt. Check the direction before writing it. Be specific ("employer", "younger brother", "rival"). Replace a vague label such as "acquaintance" once the book gives a specific one, and do not list someone merely for being in the same room.]]
@@ -194,7 +217,7 @@ local RULE_IDENTITY_TAGS = [[
 - For identity_tags: core "what they are" markers: faction membership, social class, formal status, and demonstrated abilities. Named ability classifications belong here ("Healer", "Shapeshifter"). Only include what the text explicitly establishes; never infer from personality. Update if a new identity is revealed or a faction is joined or left. Do not duplicate occupation.]]
 
 local FIELD_RULES = table.concat({
-    RULE_EVIDENCE, RULE_ALIASES, RULE_PERSONALITY, RULE_PHYSICAL, RULE_BACKGROUND,
+    RULE_EVIDENCE, RULE_ALIASES, RULE_PERSONALITY, RULE_PHYSICAL, RULE_BACKGROUND, RULE_EVENT,
     RULE_OCCUPATION, RULE_IDENTITY_TAGS, RULE_DEFINING_MOMENTS, RULE_RELATIONSHIPS,
     RULE_ROLE, RULE_NOTES, RULE_MATURE,
 }, "\n")
@@ -202,7 +225,7 @@ local FIELD_RULES = table.concat({
 local FIELD_HANDLING = [[
    - Preserve: name, first_appearance_quote, and every existing value in aliases, identity_tags, and defining_moments. You may add to them, but a character behaving differently in this passage is no reason to remove anything. Remove an identity tag only when the passage says it is no longer true.
    - Update when the passage gives reason to: occupation, role, relationships.
-   - Rewrite as one unified text, never by appending a sentence: personality, physical_description, background. Start from the existing text, keep everything in it that is specific, and work in what is new. If it contains fragments joined by "; ", merge them. Never put the same statement in two fields. If neither the passage nor a confirmed note adds anything to a field, copy that field unchanged.]]
+   - Rewrite as one unified text, never by appending a sentence: personality, physical_description, background. Start from the existing text, keep everything in it that is specific, and work in what is new. If it contains fragments joined by "; ", merge them. Never put the same statement in two fields. If neither the passage nor a confirmed note adds anything to a field, copy that field unchanged; the one exception is an empty background, which recent_events alone can fill.]]
 
 -- One profile as it appears in the extraction and re-analyze output formats
 local PROFILE_FORMAT = [[
@@ -214,7 +237,8 @@ local PROFILE_FORMAT = [[
       "first_appearance_quote": "a short verbatim quote from the text where they first appear",
       "physical_description": "looks and voice, from explicit descriptions only; empty string if none",
       "personality": "established traits only, as long as the evidence allows; empty string if none",
-      "background": "compact biography, ending with their own last known situation if there is one; empty string if none",
+      "background": "compact biography; empty string if none",
+      "event": "what they did or went through in this passage; empty string if only mentioned",
       "defining_moments": ["One-Way Door events, one past-tense sentence each"],
       "role": "protagonist or antagonist or supporting or minor",
       "relationships": ["Name (relationship type)"],
@@ -225,13 +249,13 @@ local PROFILE_FORMAT = [[
 local EXAMPLE_PASSAGE = [[
 Tessaly Brandt had not set foot in the harbour court since the winter her ship burned. Now the guild had made her its Speaker, and she wore the grey sash to prove it. "You'll be wanting the good chair, Speaker," said the clerk, a stooped man of sixty or so with ink to the elbows and a voice like a dry hinge. Joss had always been a flatterer. He counted her fee aloud, twice, before he would look up again. Tessaly dropped into the bad chair, put her boots on his ledgers, and grinned at him.]]
 
-local EXAMPLE_EXISTING = [==[{"name":"Tessaly Brandt","aliases":["Tess"],"identity_tags":["Guild member"],"occupation":"Ship's captain","first_appearance_quote":"Tess Brandt could smell rain an hour off.","physical_description":"A broad-shouldered woman with a burn scar down her left forearm.","personality":"","background":"Raised on her mother's trading barge, she became a captain at nineteen. She lost her ship to a fire. She was left stranded in the port without work.","defining_moments":["Her ship was destroyed by fire."],"role":"supporting","relationships":["Joss (acquaintance)"],"pages_seen":14,"notes":[{"id":1,"kind":"behaviour","note":"baits officials by breaking their small rules","confirmed":false},{"id":2,"kind":"clothing","note":"wears a brass whistle on a cord","confirmed":true}]}]==]
+local EXAMPLE_EXISTING = [==[{"name":"Tessaly Brandt","aliases":["Tess"],"identity_tags":["Guild member"],"occupation":"Ship's captain","first_appearance_quote":"Tess Brandt could smell rain an hour off.","physical_description":"A broad-shouldered woman with a burn scar down her left forearm.","personality":"","background":"Raised on her mother's trading barge, she became a captain at nineteen. She lost her ship to a fire. She is waiting in the port for new work.","recent_events":["p.88: Turned down a berth as first mate","p.91: Was put forward as Speaker at the guild meeting"],"defining_moments":["Her ship was destroyed by fire."],"role":"supporting","relationships":["Joss (acquaintance)"],"pages_seen":14,"notes":[{"id":1,"kind":"behaviour","note":"baits officials by breaking their small rules","confirmed":false},{"id":2,"kind":"clothing","note":"wears a brass whistle on a cord","confirmed":true}]}]==]
 
-local EXAMPLE_TESSALY = [==[{"name":"Tessaly Brandt","aliases":["Tess","Tessaly"],"identity_tags":["Guild member"],"occupation":"Guild Speaker","first_appearance_quote":"Tess Brandt could smell rain an hour off.","physical_description":"A broad-shouldered woman with a burn scar down her left forearm. She wears a brass whistle on a cord.","personality":"","background":"Raised on her mother's trading barge, she became a captain at nineteen. She lost her ship to a fire and was stranded in the port without work. The guild made her its Speaker, which brought her back to the harbour court.","defining_moments":["Her ship was destroyed by fire.","She was made Speaker of the guild."],"role":"supporting","relationships":["Joss (court clerk)"],"seen_notes":[{"id":1,"quote":"put her boots on his ledgers, and grinned at him"}],"new_notes":[]}]==]
+local EXAMPLE_TESSALY = [==[{"name":"Tessaly Brandt","aliases":["Tess","Tessaly"],"identity_tags":["Guild member"],"occupation":"Guild Speaker","first_appearance_quote":"Tess Brandt could smell rain an hour off.","physical_description":"A broad-shouldered woman with a burn scar down her left forearm. She wears a brass whistle on a cord.","personality":"","background":"Raised on her mother's trading barge, she became a captain at nineteen. She lost her ship to a fire and waited in the port for new work. The guild then made her its Speaker.","event":"Returned to the harbour court as Speaker and put her boots on Joss's ledgers","defining_moments":["Her ship was destroyed by fire.","She was made Speaker of the guild."],"role":"supporting","relationships":["Joss (court clerk)"],"seen_notes":[{"id":1,"quote":"put her boots on his ledgers, and grinned at him"}],"new_notes":[]}]==]
 
 local EXAMPLE_KEY_POINTS = [[
 Key points shown above:
-- Tessaly's background was out of date, so its last sentence was replaced with one that will stay true. "She is sitting in the harbour court" would have been wrong: that is only this scene.
+- Tessaly's background said she was waiting for work. That is over, so the sentence now says how it ended. What she did in this scene went into event, not background. Had her background been empty, her recent events would have been enough to start one: "A ship's captain without a ship, she turned down a berth as first mate and was made Speaker of the guild."
 - Being made Speaker is a permanent change of role, so it is also a defining moment, and occupation was updated.
 - The passage shows note 1 again, so it is cited in seen_notes with the words that show it. It is not confirmed yet, so personality stays empty. Note 2 is confirmed, so it went into physical_description.
 - The grey sash is new clothing seen once. It only shows her office, which is already recorded, so it is not noted.
@@ -276,7 +300,7 @@ Existing: ]] .. "[" .. EXAMPLE_EXISTING .. "]" .. [[
 Skip: none
 
 Correct output:
-{"book_context":"Seafaring fantasy set in a port governed by guilds.","characters":]] .. "[" .. EXAMPLE_TESSALY .. [[,{"name":"Joss","aliases":[],"identity_tags":[],"occupation":"Clerk of the harbour court","first_appearance_quote":"\"You'll be wanting the good chair, Speaker,\" said the clerk","physical_description":"A stooped man of about sixty with a voice like a dry hinge.","personality":"A habitual flatterer.","background":"","defining_moments":[],"role":"minor","relationships":["Tessaly Brandt (guild Speaker)"],"seen_notes":[],"new_notes":[{"kind":"behaviour","note":"counts money aloud twice before doing anything else"}]}]}
+{"book_context":"Seafaring fantasy set in a port governed by guilds.","characters":]] .. "[" .. EXAMPLE_TESSALY .. [[,{"name":"Joss","aliases":[],"identity_tags":[],"occupation":"Clerk of the harbour court","first_appearance_quote":"\"You'll be wanting the good chair, Speaker,\" said the clerk","physical_description":"A stooped man of about sixty with a voice like a dry hinge.","personality":"A habitual flatterer.","background":"","event":"Counted Tessaly's fee aloud twice after flattering her","defining_moments":[],"role":"minor","relationships":["Tessaly Brandt (guild Speaker)"],"seen_notes":[],"new_notes":[{"kind":"behaviour","note":"counts money aloud twice before doing anything else"}]}]}
 
 ]] .. EXAMPLE_KEY_POINTS .. [[
 
@@ -390,7 +414,7 @@ Clean up each text field:
 - Do not sanitize or euphemize while rewriting: established facts about a character's sexuality, prejudices, abuse committed or suffered, disownments, or killings must survive cleanup stated plainly ("his father had his lover executed", not "a compromising incident occurred")
 - For identity_tags: consolidate similar tags (e.g. merge "Soldier" and "Infantryman" into the more specific one). Remove duplicates.
 - For defining_moments: merge entries that record the same permanent outcome — exact or near-verbatim duplicates, and multiple entries logging the progressive worsening of the same injury or status. If two entries record a change and its later reversal (e.g. a device removed, then re-fitted), collapse them into one entry stating the final state. Do NOT drop or consolidate entries that describe genuinely distinct events (two injuries to different body parts are two separate One-Way Door events and must remain separate). Ensure each remaining entry reads as a permanent state change, not a scene description.
-- For background: synthesize into a compact biography of at most 5 sentences: origin and backstory first, then key turns, ending with one sentence on the last known situation, worded so it stays true later (avoid "currently" and "now"). If it has decayed into only recent events, rebuild the full arc from defining_moments and the other fields. Never record goals, fears, or personality here. If it is already focused and origin-first, preserve it.
+- For background: synthesize into a compact biography of at most 5 sentences: origin and backstory first, then key turns, every sentence worded so it stays true later (never "currently" or "now"). If it has decayed into only recent events, rebuild the full arc from defining_moments and the other fields. Never record goals, fears, or personality here. If it is already focused and origin-first, preserve it.
 - For relationships: normalize each entry to "Name (relationship type)" format. The label says what the OTHER person is to this character: "Brother to Amanda" → "Amanda (sibling)", "Amanda — Sister" → "Amanda (sister)", "rival of Kira" → "Kira (rival)". Keep the label of an entry already in that format unless the profile shows it is reversed. Deduplicate after normalizing. Use the most complete known name for each person.
 - For name and aliases: if a more complete name appears in the aliases array (e.g. name is "Sam" but aliases contains "Sam Carter"), promote the fuller name to the primary name field and move the shorter name into aliases. Only promote if the aliased version is clearly more complete, not merely a title variant (e.g. do not promote "Captain Vance" over "Vance").
 - For occupation: preserve as-is. Replace placeholder text ("Not specified.", "Unknown", "N/A") with empty string.
@@ -423,7 +447,7 @@ Key points shown above:
 - Semicolon-joined fragments ("...shadows.; She has...") are merged into one fluent sentence.
 - Case-duplicate identity_tags ("Regime official" and "Regime Official") are collapsed into one canonical form.
 - Personality: two overlapping semicolon-joined paragraphs synthesized down to a short trait description with no repeated ideas.
-- Background: semicolon fragments merged into an origin-first biography; "currently assigned" reworded as a closing sentence that stays true.
+- Background: semicolon fragments merged into an origin-first biography; "currently assigned" reworded as a sentence that stays true.
 ---
 
 Character profile to clean:
@@ -433,7 +457,7 @@ Character profile to clean:
 -- What a response may contain; see UtilsShared.sanitizeRecord
 local CHARACTER_SCHEMA = {
     name = "string", occupation = "string", role = "string", physical_description = "string",
-    personality = "string", background = "string", first_appearance_quote = "string",
+    personality = "string", background = "string", event = "string", first_appearance_quote = "string",
     aliases = "list", identity_tags = "list", defining_moments = "list", relationships = "list",
     new_notes = "raw", seen_notes = "raw",
 }
@@ -449,7 +473,9 @@ local function sanitizeCharacters(list)
         for _, field in ipairs({ "personality", "physical_description" }) do
             c[field] = c[field] and UtilsShared.dropRepeatedSentences(c[field], c.background)
         end
-        if c.background then c.background = UtilsCharacter.dropOvertakenSituations(c.background) end
+        if c.background then c.background = UtilsCharacter.dropPassingSituations(c.background) end
+        -- the prompt's own limit, which a small model does not always keep to
+        if c.personality then c.personality = UtilsCharacter.capSentences(c.personality, 3) end
         if c.aliases then c.aliases = UtilsCharacter.dropDescriptiveAliases(c.aliases) end
     end
     return characters
@@ -473,11 +499,27 @@ function GeminiClient.setThinkingBudget(budget)
     GeminiClient._thinking_budget = tonumber(budget) or 512
 end
 
-function GeminiClient:_modelInfo()
+local function findModel(id)
     for _, m in ipairs(GeminiClient.MODELS) do
-        if m.id == self.model then return m end
+        if m.id == id then return m end
     end
-    return nil
+end
+
+function GeminiClient:_modelInfo()
+    return findModel(self.model)
+end
+
+-- Display name of a model's provider and the setting that holds its API key
+local PROVIDERS = {
+    gemini    = { name = "Gemini",    key_setting = "kocharacters_extraction_api_key" },
+    anthropic = { name = "Anthropic", key_setting = "kocharacters_anthropic_api_key" },
+}
+function GeminiClient.providerFor(model_id)
+    return PROVIDERS[(findModel(model_id) or {}).provider or "gemini"]
+end
+
+function GeminiClient:_isAnthropic()
+    return GeminiClient.providerFor(self.model) == PROVIDERS.anthropic
 end
 
 function GeminiClient:_genConfig(temperature, max_tokens)
@@ -495,20 +537,25 @@ function GeminiClient:_genConfig(temperature, max_tokens)
     return config
 end
 
--- Extract text content from a parsed Gemini response envelope; returns text or nil, err
-local function extractCandidateText(parsed)
-    local text = parsed.candidates
-        and parsed.candidates[1]
-        and parsed.candidates[1].content
-        and parsed.candidates[1].content.parts
-        and parsed.candidates[1].content.parts[1]
-        and parsed.candidates[1].content.parts[1].text
-    if not text or text == "" then
-        local reason = parsed.candidates and parsed.candidates[1]
-            and parsed.candidates[1].finishReason or "unknown"
-        return nil, "Gemini returned no text content. Finish reason: " .. reason
+-- Text of a parsed Gemini reply; returns text or nil, err
+local function geminiText(parsed)
+    local candidate = parsed.candidates and parsed.candidates[1] or {}
+    local part = candidate.content and candidate.content.parts and candidate.content.parts[1]
+    if part and part.text and part.text ~= "" then return part.text end
+    return nil, "Gemini returned no text content. Finish reason: " .. (candidate.finishReason or "unknown")
+end
+
+-- Text of a parsed Claude reply; returns text or nil, err. A reply that stopped early
+-- (refused, or cut off at the token limit) is an error even when it holds some text.
+local function claudeText(parsed)
+    local texts = {}
+    for _, block in ipairs(parsed.content or {}) do
+        if block.type == "text" then table.insert(texts, block.text) end
     end
-    return text
+    if parsed.stop_reason ~= "end_turn" or #texts == 0 then
+        return nil, "Claude returned no complete reply. Stop reason: " .. tostring(parsed.stop_reason)
+    end
+    return table.concat(texts)
 end
 
 -- Strip markdown code fences Gemini sometimes adds despite instructions
@@ -524,11 +571,20 @@ end
 function GeminiClient.isRetryableError(err)
     if type(err) ~= "string" then return false end
     return err:find("Network error") ~= nil
-        or err:find("503")          ~= nil
+        or err:find("HTTP 5%d%d")   ~= nil
         or err:find("429")          ~= nil
         or err:find("quota")        ~= nil
         or err:find("high demand")  ~= nil
         or err:find("overload")     ~= nil
+end
+
+-- Returns true if err means the key or the account needs the user's attention (wrong key,
+-- no credit). Every further request would fail the same way until it is fixed.
+function GeminiClient.isAccountError(err)
+    if type(err) ~= "string" or err:find("HTTP 429") then return false end
+    return err:find("HTTP 40[123]")             ~= nil
+        or err:find("credit balance", 1, true)  ~= nil
+        or err:find("API key", 1, true)         ~= nil
 end
 
 -- Returns true if the kernel routing table has a default route (network interface up).
@@ -561,32 +617,68 @@ local function httpsRequest(req)
     return ok, status, table.concat(body)
 end
 
--- POST prompt to Gemini; returns stripped candidate text, err, usage
-function GeminiClient:_post(prompt, temperature, max_tokens)
-    local request_body = json.encode({
+-- Anthropic error bodies name the kind of error; the status code is not in the body.
+local CLAUDE_ERROR_CODES = {
+    overloaded_error = 529, rate_limit_error = 429, api_error = 503, timeout_error = 503,
+    authentication_error = 401, billing_error = 402, permission_error = 403, invalid_request_error = 400, not_found_error = 404,
+}
+
+-- Decode a raw reply body from either provider; returns text, nil, usage or nil, err
+local function decodeReply(raw, status)
+    local parsed, _, err = json.decode(raw)
+    if type(parsed) ~= "table" then
+        return nil, "Failed to parse the AI response: " .. tostring(err)
+    end
+    if parsed.error or (status and status ~= 200) then
+        local e = type(parsed.error) == "table" and parsed.error or {}
+        local code = status or e.code or CLAUDE_ERROR_CODES[e.type] or "?"
+        return nil, "API error (HTTP " .. tostring(code) .. "): " .. (e.message or raw:sub(1, 200))
+    end
+    local text, text_err = (parsed.content and claudeText or geminiText)(parsed)
+    if not text then return nil, text_err end
+    return stripCodeFences(text), nil, extractUsage(parsed)
+end
+
+-- Claude spends its thinking from the same limit as the answer, so it gets extra room.
+local CLAUDE_THINKING_ROOM = 8192
+
+function GeminiClient:_encodeRequest(prompt, temperature, max_tokens)
+    if self:_isAnthropic() then
+        return json.encode({
+            model         = self.model,
+            max_tokens    = (max_tokens or 8192) + CLAUDE_THINKING_ROOM,
+            output_config = { effort = "low" },
+            messages      = {{ role = "user", content = prompt }},
+        })
+    end
+    return json.encode({
         contents         = {{ parts = {{ text = prompt }} }},
         generationConfig = self:_genConfig(temperature, max_tokens),
     })
-    local api_url = API_MODELS_BASE .. self.model .. ":generateContent"
+end
+
+-- URL and provider-specific headers for a generation request
+function GeminiClient:_endpoint()
+    if self:_isAnthropic() then
+        return ANTHROPIC_URL, { ["x-api-key"] = self.api_key, ["anthropic-version"] = "2023-06-01" }
+    end
+    return API_MODELS_BASE .. self.model .. ":generateContent?key=" .. self.api_key, {}
+end
+
+-- POST prompt to the model; returns reply text, err, usage
+function GeminiClient:_post(prompt, temperature, max_tokens)
+    local request_body = self:_encodeRequest(prompt, temperature, max_tokens)
+    local url, headers = self:_endpoint()
+    headers["Content-Type"]   = "application/json"
+    headers["Content-Length"] = tostring(#request_body)
     local ok, status, raw = httpsRequest({
-        url    = api_url .. "?key=" .. self.api_key,
-        method = "POST",
-        headers = {
-            ["Content-Type"]   = "application/json",
-            ["Content-Length"] = tostring(#request_body),
-        },
-        source = ltn12.source.string(request_body),
+        url     = url,
+        method  = "POST",
+        headers = headers,
+        source  = ltn12.source.string(request_body),
     })
     if not ok then return nil, "Network error: " .. tostring(status) end
-    local parsed = json.decode(raw)
-    if not parsed then return nil, "Failed to parse Gemini response" end
-    if status ~= 200 then
-        local detail = parsed.error and parsed.error.message or raw:sub(1, 200)
-        return nil, "API error (HTTP " .. tostring(status) .. "): " .. detail
-    end
-    local text, err = extractCandidateText(parsed)
-    if not text then return nil, err end
-    return stripCodeFences(text), nil, extractUsage(parsed)
+    return decodeReply(raw, status)
 end
 
 -- Build the extraction prompt
@@ -613,25 +705,12 @@ end
 
 -- Parse a raw Gemini response body string; returns characters, nil, usage, book_context or nil, err
 function GeminiClient:_parseResponseBody(raw)
-    local parsed, _, err = json.decode(raw)
-    if not parsed then
-        return nil, "Failed to parse Gemini response: " .. tostring(err)
-    end
-
-    if type(parsed) == "table" and parsed.error then
-        local status_code = parsed.error.code or "?"
-        local detail = parsed.error.message or raw:sub(1, 200)
-        return nil, "API error (HTTP " .. tostring(status_code) .. "): " .. detail
-    end
-
-    local text, text_err = extractCandidateText(parsed)
-    if not text then return nil, text_err end
-
-    text = stripCodeFences(text)
+    local text, err, usage = decodeReply(raw)
+    if not text then return nil, err end
 
     local result, _, jerr = json.decode(text)
     if not result then
-        return nil, "Gemini returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
+        return nil, "The AI returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
     end
 
     -- Support both new object format {characters, book_context} and legacy bare array
@@ -647,17 +726,14 @@ function GeminiClient:_parseResponseBody(raw)
 
     if type(book_context) ~= "string" then book_context = nil end
 
-    return sanitizeCharacters(characters), nil, extractUsage(parsed), book_context
+    return sanitizeCharacters(characters), nil, usage, book_context
 end
 
 -- Write a request body to a file for async dispatch; returns true or nil, err
 function GeminiClient:_writeRequestFile(path, prompt, temperature, max_tokens)
     local f = io.open(path, "w")
     if not f then return nil, "Could not write request file: " .. path end
-    f:write(json.encode({
-        contents         = {{ parts = {{ text = prompt }} }},
-        generationConfig = self:_genConfig(temperature, max_tokens),
-    }))
+    f:write(self:_encodeRequest(prompt, temperature, max_tokens))
     f:close()
     return true
 end
@@ -670,26 +746,16 @@ function GeminiClient:_parseJsonResponseFile(path)
     local raw = f:read("*a")
     f:close()
 
-    local parsed, _, err = json.decode(raw)
-    if not parsed then
-        return nil, "Failed to parse Gemini response: " .. tostring(err)
-    end
-    if type(parsed) == "table" and parsed.error then
-        local detail = parsed.error.message or raw:sub(1, 200)
-        return nil, "API error (HTTP " .. tostring(parsed.error.code or "?") .. "): " .. detail
-    end
-
-    local text, text_err = extractCandidateText(parsed)
-    if not text then return nil, text_err end
-    text = stripCodeFences(text)
+    local text, err, usage = decodeReply(raw)
+    if not text then return nil, err end
     local result, _, jerr = json.decode(text)
     if not result then
-        return nil, "Gemini returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
+        return nil, "The AI returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
     end
     if type(result) ~= "table" then
         return nil, "Expected a JSON array or object, got: " .. type(result)
     end
-    return result, nil, extractUsage(parsed)
+    return result, nil, usage
 end
 
 -- Write an extraction request to path for async use; returns true or nil, err
@@ -741,9 +807,15 @@ function GeminiClient:parseCodexCreateResponseFile(path)
     return entry, nil, usage
 end
 
--- Returns the full extraction API URL with key for use in async curl commands
-function GeminiClient:asyncExtractUrl()
-    return API_MODELS_BASE .. self.model .. ":generateContent?key=" .. self.api_key
+-- Send a prepared request file from a background process, which writes the reply to
+-- resp_file. Extra headers travel as "name: value" arguments after the file paths.
+function GeminiClient:launchAsync(req_file, resp_file)
+    local plugin_dir   = debug.getinfo(1, "S").source:sub(2):match("(.+/)")
+    local url, headers = self:_endpoint()
+    local args = { plugin_dir .. "async_request.lua", req_file, url, resp_file }
+    for name, value in pairs(headers) do table.insert(args, name .. ": " .. value) end
+    for i, arg in ipairs(args) do args[i] = '"' .. arg:gsub('[\\"$`]', "") .. '"' end
+    os.execute("cd /mnt/us/koreader && ./luajit " .. table.concat(args, " ") .. " >/dev/null 2>&1 &")
 end
 
 -- Send request to Gemini and return parsed character list or error
@@ -756,7 +828,7 @@ function GeminiClient:extractCharacters(page_text, skip_names, existing_characte
     if not text then return nil, err end
     local result, _, jerr = json.decode(text)
     if not result then
-        return nil, "Gemini returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
+        return nil, "The AI returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
     end
     local characters, book_ctx
     if type(result) == "table" and result.characters then
@@ -783,7 +855,7 @@ function GeminiClient:reanalyzeCharacter(page_text, char, reanalyze_prompt)
     if not text then return nil, err end
     local characters, _, jerr = json.decode(text)
     if not characters then
-        return nil, "Gemini returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
+        return nil, "The AI returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
     end
     if type(characters) ~= "table" then
         return nil, "Expected a JSON array, got: " .. type(characters)
@@ -803,7 +875,7 @@ For each character, clean up the text fields:
 - Do not sanitize or euphemize while rewriting: established facts about a character's sexuality, prejudices, abuse committed or suffered, disownments, or killings must survive cleanup stated plainly ("his father had his lover executed", not "a compromising incident occurred")
 - For identity_tags: consolidate similar tags (e.g. merge "Soldier" and "Infantryman" into the more specific one). Remove duplicates.
 - For defining_moments: merge entries that record the same permanent outcome — exact or near-verbatim duplicates, and multiple entries logging the progressive worsening of the same injury or status. If two entries record a change and its later reversal (e.g. a device removed, then re-fitted), collapse them into one entry stating the final state. Do NOT drop or consolidate entries that describe genuinely distinct events (two injuries to different body parts are two separate One-Way Door events and must remain separate). Ensure each remaining entry reads as a permanent state change, not a scene description.
-- For background: synthesize into a compact biography of at most 5 sentences: origin and backstory first, then key turns, ending with one sentence on the last known situation, worded so it stays true later (avoid "currently" and "now"). If it has decayed into only recent events, rebuild the full arc from defining_moments and the other fields. Never record goals, fears, or personality here. If it is already focused and origin-first, preserve it.
+- For background: synthesize into a compact biography of at most 5 sentences: origin and backstory first, then key turns, every sentence worded so it stays true later (never "currently" or "now"). If it has decayed into only recent events, rebuild the full arc from defining_moments and the other fields. Never record goals, fears, or personality here. If it is already focused and origin-first, preserve it.
 - For relationships: normalize each entry to "Name (relationship type)" format. The label says what the OTHER person is to this character: "Brother to Amanda" → "Amanda (sibling)", "Amanda — Sister" → "Amanda (sister)", "rival of Kira" → "Kira (rival)". Keep the label of an entry already in that format unless the profile shows it is reversed. Deduplicate after normalizing. Use the most complete known name for each person — if a shortened name in a relationship (e.g. "Amanda") matches a character who appears by full name elsewhere in this batch (e.g. "Amanda Clarke"), expand it to the full name.
 - For name and aliases: if a more complete name appears in the aliases array (e.g. name is "Sam" but aliases contains "Sam Carter"), promote the fuller name to the primary name field and move the shorter name into aliases. Only promote if the aliased version is clearly more complete, not merely a title variant (e.g. do not promote "Captain Vance" over "Vance").
 - For occupation: preserve as-is. Replace placeholder text ("Not specified.", "Unknown", "N/A") with empty string.
@@ -825,7 +897,7 @@ Key points shown above:
 - Semicolon-joined fragments ("...shadows.; She has...") are merged into one fluent sentence.
 - Case-duplicate identity_tags ("Regime official" and "Regime Official") are collapsed into one canonical form.
 - Personality: two overlapping semicolon-joined paragraphs synthesized down to a short trait description with no repeated ideas.
-- Background: semicolon fragments merged into an origin-first biography; "currently assigned" reworded as a closing sentence that stays true.
+- Background: semicolon fragments merged into an origin-first biography; "currently assigned" reworded as a sentence that stays true.
 - Output is a JSON array with exactly the same number of elements as the input, in the same order.
 ---
 
@@ -1204,7 +1276,7 @@ function GeminiClient:createCodexEntry(page_text, name, prompt_template)
     if not text then return nil, err end
     local entry, _, jerr = json.decode(text)
     if not entry then
-        return nil, "Gemini returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
+        return nil, "The AI returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
     end
     if type(entry) ~= "table" or type(entry.name) ~= "string" then
         return nil, "Expected a JSON object with a name field"
@@ -1227,7 +1299,7 @@ function GeminiClient:enrichCodexEntries(page_text, entries, prompt_template)
     if not text then return nil, err end
     local result, _, jerr = json.decode(text)
     if not result then
-        return nil, "Gemini returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
+        return nil, "The AI returned invalid JSON: " .. tostring(jerr) .. "\nRaw: " .. text:sub(1, 200)
     end
     if type(result) ~= "table" then
         return nil, "Expected a JSON array, got: " .. type(result)

@@ -1,6 +1,6 @@
 # KoCharacters — KOReader Plugin
 
-Automatically extract, track, and enrich character profiles from your books using the **Google Gemini AI API** (free tier). Generate AI portraits using **Google Imagen**. Runs on KOReader on Kindle and other supported devices.
+Automatically extract, track, and enrich character profiles from your books using the **Google Gemini AI API** (free tier) or **Claude Haiku** (paid). Generate AI portraits using **Google Imagen**. Runs on KOReader on Kindle and other supported devices.
 
 ---
 
@@ -14,6 +14,14 @@ Automatically extract, track, and enrich character profiles from your books usin
 4. Copy the key (it starts with `AIza…`)
 5. No credit card required — free tier gives 500 requests/day and 1M tokens/day
 
+### Claude Haiku (optional alternative to Gemini — paid)
+
+1. Go to **platform.claude.com**, sign in, and add credit under Billing
+2. Create an API key (it starts with `sk-ant-…`)
+3. Paste it into **Settings... → AI Settings... → Anthropic key**, then choose **Claude Haiku 5.5** under **AI model**
+
+One model is used at a time for everything: characters and codex. Where this page says "Gemini", it means whichever model you chose.
+
 ### Imagen (portrait generation — paid)
 
 Portrait generation uses the Google Imagen API, which requires a Google Cloud project with billing enabled. The same key format (`AIza…`) is used but must be created in Google AI Studio with Imagen access enabled. Imagen charges per image generated.
@@ -25,7 +33,7 @@ Portrait generation uses the Google Imagen API, which requires a Google Cloud pr
 1. Copy the `kocharacters.koplugin/` folder into your KOReader `plugins/` directory
 2. Restart KOReader
 3. Open any book, tap the menu → **KoCharacters** → **Settings...** → **AI Settings...**
-4. Paste your Gemini Character Extraction key
+4. Paste your Gemini key (or an Anthropic key, and choose a Claude model)
 5. Optionally paste your Gemini Image Generation key to enable portrait generation
 
 ---
@@ -86,9 +94,11 @@ Every time a known character appears on a scanned page, their full current profi
 
 Gemini is instructed to write **synthesised descriptions, not event logs** — personality fields read as character traits ("reckless and fiercely loyal") rather than lists of actions.
 
+Each entry also shows a **"Last seen p.N"** line with the last thing that character did, so you can pick up where you left off after a break. Details already saved are protected: a background sentence that an update would silently drop is kept.
+
 There are two enrichment paths depending on how Gemini names the character:
 
-- **Exact name match** — Gemini returns "John" and "John" already exists. The existing record is silently replaced with the updated version. This is the normal path.
+- **Exact name match** — Gemini returns "John" and "John" already exists. The existing record is updated in place; blank values never erase saved text. This is the normal path.
 - **Near-duplicate name** — Gemini returns "Jon" or "Mr. Smith" for an existing "John" or "Smith" (Levenshtein distance ≤ 2, or one name is a substring of the other). The plugin merges the new details into the existing record and sets the **"cleanup needed"** flag.
 
 ### Duplicate and conflict detection
@@ -183,7 +193,7 @@ The book ID is derived from the sanitized book title and a byte-sum hash of the 
 |---|---|
 | **Name** | Full name or best available name |
 | **Aliases** | Nicknames, titles, alternate names |
-| **Role** | protagonist / antagonist / supporting / unknown |
+| **Role** | protagonist / antagonist / supporting / minor / unknown. Who counts as a protagonist is worked out from how many pages each character is on, so it can change as you read; a role you set yourself is kept |
 | **Occupation** | Job title or role in society (e.g. blacksmith, spy, physician) |
 | **Physical description** | Appearance details from explicit descriptions |
 | **Personality** | Stable traits synthesised from behaviour |
@@ -200,7 +210,9 @@ The book ID is derived from the sanitized book title and a byte-sum hash of the 
 
 | Setting | Description |
 |---|---|
-| **Gemini Character Extraction key** | API key used for character extraction, cleanup, and relationship mapping |
+| **Gemini key** | Used for all character and codex work when a Gemini model is chosen |
+| **Anthropic key** | Used for all character and codex work when a Claude model is chosen |
+| **AI model** | The one model used for characters and codex |
 | **Gemini Image Generation key** | API key used for portrait generation via Imagen |
 | **Imagen model** | Choose between `imagen-4.0-fast-generate-001`, `imagen-4.0-generate-001`, or `imagen-4.0-ultra-generate-001` |
 | **Edit extraction prompt** | Customise the prompt sent to Gemini for character extraction |
@@ -233,7 +245,7 @@ The book ID is derived from the sanitized book title and a byte-sum hash of the 
 ## Requirements
 
 - KOReader with `ssl.https` / `ltn12` support (standard on Kindle builds)
-- A free Google Gemini API key from aistudio.google.com (for character extraction)
+- A free Google Gemini API key from aistudio.google.com, or an Anthropic API key from platform.claude.com (for characters and codex)
 - A Google Imagen API key (optional, for portrait generation)
 - `unzip` available on the device (standard on Kindle)
 - `base64` and `curl` available on the device (standard on Kindle, required for portrait generation and server upload)

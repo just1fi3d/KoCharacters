@@ -51,52 +51,40 @@ function UISettings.editPrompt(plugin, title, setting_key, default_prompt)
     dialog:onShowKeyboard()
 end
 
--- Shows the Gemini extraction API key input dialog.
-function UISettings.setExtractionApiKey(plugin)
-    local InputDialog = require("ui/widget/inputdialog")
-    local current_key = G_reader_settings:readSetting("kocharacters_extraction_api_key") or ""
-    local dialog
-    dialog = InputDialog:new{
-        title       = "Gemini Character Extraction Key",
-        input       = current_key,
-        input_hint  = "AIza...",
-        description = "API key used for character extraction, cleanup,\nand relationship mapping.\nGet a free key at aistudio.google.com",
-        buttons = {{
-            { text = "Cancel", callback = function() UIManager:close(dialog) end },
-            {
-                text = "Save", is_enter_default = true,
-                callback = function()
-                    local key = (dialog:getInputText() or ""):match("^%s*(.-)%s*$") or ""
-                    G_reader_settings:saveSetting("kocharacters_extraction_api_key", key)
-                    UIManager:close(dialog)
-                    plugin:showMsg("Character extraction key saved.", 2)
-                end,
-            },
-        }},
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
-end
+local API_KEYS = {
+    extraction = {
+        setting = "kocharacters_extraction_api_key", title = "Gemini Key", hint = "AIza...",
+        help = "Used for characters and codex when a Gemini model is chosen.\nGet a free key at aistudio.google.com",
+    },
+    anthropic = {
+        setting = "kocharacters_anthropic_api_key", title = "Anthropic Key", hint = "sk-ant-...",
+        help = "Used for characters and codex when a Claude model is chosen.\nCreate a key at platform.claude.com",
+    },
+    imagen = {
+        setting = "kocharacters_imagen_api_key", title = "Gemini Image Generation Key", hint = "AIza...",
+        help = "Used for portrait generation (Imagen).\nGet a key at aistudio.google.com",
+    },
+}
 
--- Shows the Imagen API key input dialog.
-function UISettings.setApiKey(plugin)
+-- Shows the input dialog for one of API_KEYS.
+function UISettings.editApiKey(plugin, which)
     local InputDialog = require("ui/widget/inputdialog")
-    local current_key = G_reader_settings:readSetting("kocharacters_imagen_api_key") or ""
+    local key_info = API_KEYS[which]
     local dialog
     dialog = InputDialog:new{
-        title       = "Gemini Image Generation Key",
-        input       = current_key,
-        input_hint  = "AIza...",
-        description = "API key used for portrait generation (Imagen).\nGet a key at aistudio.google.com",
+        title       = key_info.title,
+        input       = G_reader_settings:readSetting(key_info.setting) or "",
+        input_hint  = key_info.hint,
+        description = key_info.help,
         buttons = {{
             { text = "Cancel", callback = function() UIManager:close(dialog) end },
             {
                 text = "Save", is_enter_default = true,
                 callback = function()
                     local key = (dialog:getInputText() or ""):match("^%s*(.-)%s*$") or ""
-                    G_reader_settings:saveSetting("kocharacters_imagen_api_key", key)
+                    G_reader_settings:saveSetting(key_info.setting, key)
                     UIManager:close(dialog)
-                    plugin:showMsg("Image generation key saved.", 2)
+                    plugin:showMsg(key_info.title .. " saved.", 2)
                 end,
             },
         }},
@@ -120,18 +108,23 @@ function UISettings.open(plugin)
             title      = "AI Settings",
             item_table = {
                 {
-                    text     = "Gemini Character Extraction key",
-                    callback = function() UISettings.setExtractionApiKey(plugin) end,
-                    help     = "API key used for character extraction, cleanup, reanalysis, and relationship mapping. Get a free key at aistudio.google.com.\n\nFree tier limits: 15 requests/min, 500 requests/day, 250 000 tokens/min.",
+                    text     = "Gemini key",
+                    callback = function() UISettings.editApiKey(plugin, "extraction") end,
+                    help     = "Used for all character and codex work when a Gemini model is chosen. Get a free key at aistudio.google.com.\n\nFree tier limits: 15 requests/min, 500 requests/day, 250 000 tokens/min.",
+                },
+                {
+                    text     = "Anthropic key",
+                    callback = function() UISettings.editApiKey(plugin, "anthropic") end,
+                    help     = "Used for all character and codex work when a Claude model is chosen. Create a key at platform.claude.com; usage is billed to that account.",
                 },
                 {
                     text_func = function()
                         local id = G_reader_settings:readSetting("kocharacters_gemini_model")
                                    or GeminiClient.DEFAULT_MODEL
                         for _, m in ipairs(GeminiClient.MODELS) do
-                            if m.id == id then return "Gemini model: " .. m.name end
+                            if m.id == id then return "AI model: " .. m.name end
                         end
-                        return "Gemini model: " .. id
+                        return "AI model: " .. id
                     end,
                     callback = function()
                         UISettings.chooseModel(plugin, function()
@@ -139,7 +132,7 @@ function UISettings.open(plugin)
                             openAISettings()
                         end)
                     end,
-                    help     = "The Gemini model used for all character and codex extraction. Free-tier models are available at no cost but have lower rate limits. Paid models require a billing-enabled API key and offer higher quality or higher throughput.",
+                    help     = "The one model used for all character and codex work. Each provider needs its own key. Free-tier models are available at no cost but have lower rate limits. Paid models require a billing-enabled API key and offer higher quality or higher throughput.",
                 },
                 {
                     text_func = function()
@@ -181,7 +174,7 @@ function UISettings.open(plugin)
                 },
                 {
                     text     = "Gemini Image Generation key",
-                    callback = function() UISettings.setApiKey(plugin) end,
+                    callback = function() UISettings.editApiKey(plugin, "imagen") end,
                     help     = "A separate API key used to generate character portrait images with Google Imagen. Can be the same key as the extraction key, or a different one. Requires Imagen API access on your Google Cloud project.",
                 },
                 {
@@ -223,14 +216,14 @@ function UISettings.open(plugin)
                     callback = function() UISettings.editPrompt(plugin,
                         "Extraction Prompt", "kocharacters_extraction_prompt",
                         GeminiClient.DEFAULT_EXTRACTION_PROMPT) end,
-                    help     = "The prompt sent to Gemini when scanning a page for new characters. Edit to change which fields are extracted, how characters are described, or to add custom instructions for your genre.",
+                    help     = "The prompt sent to the AI when scanning a page for new characters. Edit to change which fields are extracted, how characters are described, or to add custom instructions for your genre.",
                 },
                 {
                     text     = "Edit cleanup prompt",
                     callback = function() UISettings.editPrompt(plugin,
                         "Cleanup Prompt", "kocharacters_cleanup_prompt",
                         GeminiClient.DEFAULT_CLEANUP_PROMPT) end,
-                    help     = "The prompt used when cleaning up a single character. Controls how Gemini merges near-duplicate entries, normalises phrasing, and polishes character text fields.",
+                    help     = "The prompt used when cleaning up a single character. Controls how the AI merges near-duplicate entries, normalises phrasing, and polishes character text fields.",
                 },
                 {
                     text     = "Edit batch cleanup prompt",
@@ -244,14 +237,14 @@ function UISettings.open(plugin)
                     callback = function() UISettings.editPrompt(plugin,
                         "Re-analyze Prompt", "kocharacters_reanalyze_prompt",
                         GeminiClient.DEFAULT_REANALYZE_PROMPT) end,
-                    help     = "The prompt used when you tap 'Re-analyze' on an individual character. Gemini re-reads the character's existing profile alongside the current page text and produces an updated version.",
+                    help     = "The prompt used when you tap 'Re-analyze' on an individual character. The AI re-reads the character's existing profile alongside the current page text and produces an updated version.",
                 },
                 {
                     text     = "Edit relationship map prompt",
                     callback = function() UISettings.editPrompt(plugin,
                         "Relationship Map Prompt", "kocharacters_relationship_map_prompt",
                         GeminiClient.DEFAULT_RELATIONSHIP_MAP_PROMPT) end,
-                    help     = "The prompt used to generate the relationship map. Controls how Gemini describes the connections, alliances, conflicts, and dynamics between characters in the book.",
+                    help     = "The prompt used to generate the relationship map. Controls how the AI describes the connections, alliances, conflicts, and dynamics between characters in the book.",
                 },
                 {
                     text     = "Edit portrait prompt",
@@ -272,28 +265,28 @@ function UISettings.open(plugin)
                     callback = function() UISettings.editPrompt(plugin,
                         "Merge Detection Prompt", "kocharacters_merge_detection_prompt",
                         GeminiClient.DEFAULT_MERGE_DETECTION_PROMPT) end,
-                    help     = "The prompt used when checking a batch of characters for near-duplicates. Gemini reviews the list and flags entries that likely represent the same character under different names or spellings.",
+                    help     = "The prompt used when checking a batch of characters for near-duplicates. The AI reviews the list and flags entries that likely represent the same character under different names or spellings.",
                 },
                 {
                     text     = "Edit codex create prompt",
                     callback = function() UISettings.editPrompt(plugin,
                         "Codex Create Prompt", "kocharacters_codex_create_prompt",
                         GeminiClient.DEFAULT_CODEX_CREATE_PROMPT) end,
-                    help     = "The prompt used when you long-press a word and tap 'Track in Codex'. Controls how Gemini classifies and describes the new world-building entry.",
+                    help     = "The prompt used when you long-press a word and tap 'Track in Codex'. Controls how the AI classifies and describes the new world-building entry.",
                 },
                 {
                     text     = "Edit codex update prompt",
                     callback = function() UISettings.editPrompt(plugin,
                         "Codex Update Prompt", "kocharacters_codex_update_prompt",
                         GeminiClient.DEFAULT_CODEX_UPDATE_PROMPT) end,
-                    help     = "The prompt used during auto-enrichment when known codex entries appear on a scanned page. Controls how Gemini updates existing entries with new context.",
+                    help     = "The prompt used during auto-enrichment when known codex entries appear on a scanned page. Controls how the AI updates existing entries with new context.",
                 },
                 {
                     text     = "Edit codex cleanup prompt",
                     callback = function() UISettings.editPrompt(plugin,
                         "Codex Cleanup Prompt", "kocharacters_codex_cleanup_prompt",
                         GeminiClient.DEFAULT_CODEX_CLEANUP_PROMPT) end,
-                    help     = "The prompt used by 'Cleanup all codex entries'. Controls how Gemini deduplicates and tidies description and connection fields.",
+                    help     = "The prompt used by 'Cleanup all codex entries'. Controls how the AI deduplicates and tidies description and connection fields.",
                 },
                 {
                     text     = "View book context (auto-built)",
@@ -315,7 +308,7 @@ function UISettings.open(plugin)
                             end,
                         })
                     end,
-                    help     = "Shows the accumulated summary the plugin has built for this book from previous scans. This context is included in extraction prompts to give Gemini continuity across pages. Tap to view; you can clear it here to start fresh.",
+                    help     = "Shows the accumulated summary the plugin has built for this book from previous scans. This context is included in extraction prompts to give the AI continuity across pages. Tap to view; you can clear it here to start fresh.",
                 },
             },
             width       = Screen:getWidth(),
@@ -336,7 +329,7 @@ function UISettings.open(plugin)
             {
                 text     = "AI Settings",
                 callback = function() openAISettings() end,
-                help     = "Opens AI configuration: set your Gemini API key, Imagen API key, and customise the AI prompts used for extraction, cleanup, reanalysis, and portrait generation.",
+                help     = "Opens AI configuration: set your Gemini, Anthropic and Imagen API keys, choose the model, and customise the AI prompts used for extraction, cleanup, reanalysis, and portrait generation.",
             },
             {
                 text     = "Underline tracked names...",
@@ -400,7 +393,7 @@ function UISettings.open(plugin)
                     return "Cleanup batch size: "
                         .. (G_reader_settings:readSetting("kocharacters_cleanup_batch_size") or 5)
                 end,
-                help     = "How many characters are sent to Gemini in a single cleanup request. Smaller batches use more API calls but stay safely under the rate limit. Default: 5.",
+                help     = "How many characters are sent to the AI in a single cleanup request. Smaller batches use more API calls but stay safely under the rate limit. Default: 5.",
                 callback = function()
                     local dialog
                     dialog = InputDialog:new{
@@ -518,7 +511,7 @@ function UISettings.open(plugin)
             {
                 text     = "View API usage",
                 callback = function() plugin:onViewUsage() end,
-                help     = "Shows your Gemini API consumption grouped by date: prompt tokens (text sent to the AI), output tokens (text received back), and image generation calls.\n\nUseful for tracking against free-tier limits: 15 requests/min, 500 requests/day, 250 000 tokens/min.",
+                help     = "Shows your AI consumption grouped by date: prompt tokens (text sent to the AI), output tokens (text received back), and image generation calls.\n\nUseful for tracking against free-tier limits: 15 requests/min, 500 requests/day, 250 000 tokens/min.",
             },
             {
                 text     = "Clear character database",
@@ -610,7 +603,7 @@ function UISettings.open(plugin)
                     UIManager:show(TextViewer:new{
                         title = "About KoCharacters",
                         text  = "KoCharacters v" .. (meta.version or "?") .. "\n\n"
-                             .. "Automatically extract, track, and enrich character profiles from your books using Google Gemini AI. "
+                             .. "Automatically extract, track, and enrich character profiles from your books using Google Gemini or Claude. "
                              .. "Generate portraits with Google Imagen. Runs on KOReader on Kindle and other supported devices.\n\n"
                              .. "\xC2\xA9 2026\nNefelodamon\n\n"
                              .. "https://github.com/nefelodamon/KoCharacters",
@@ -800,7 +793,7 @@ function UISettings.chooseModel(plugin, on_close)
     end
 
     model_menu = Menu:new{
-        title      = "Select Gemini Model",
+        title      = "Select AI Model",
         item_table = items,
         width      = Screen:getWidth(),
         show_parent = plugin.ui,
@@ -857,7 +850,7 @@ function UISettings.onViewUsage(plugin)
 
     local TextViewer = require("ui/widget/textviewer")
     UIManager:show(TextViewer:new{
-        title  = "API Usage (Gemini + Imagen)",
+        title  = "API Usage",
         text   = table.concat(lines, "\n"),
         width  = math.floor(Screen:getWidth() * 0.9),
         height = math.floor(Screen:getHeight() * 0.85),
