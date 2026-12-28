@@ -2,7 +2,27 @@
 -- Pure utility functions for character data: duplicate detection and display formatting.
 -- No I/O, no UI, no shared state. Safe to require from any module.
 
+local UtilsNotes  = require("utils_notes")
+local UtilsShared = require("utils_shared")
+
 local UtilsCharacter = {}
+
+-- The view of a character record that goes into a prompt.
+-- with_notes: include the hidden observation notes and page count (extraction only)
+function UtilsCharacter.promptProfile(c, with_notes)
+    local p = {
+        name = c.name, aliases = c.aliases, identity_tags = c.identity_tags,
+        occupation = c.occupation, first_appearance_quote = c.first_appearance_quote,
+        physical_description = c.physical_description, personality = c.personality,
+        background = c.background, defining_moments = c.defining_moments,
+        role = c.role, relationships = c.relationships,
+    }
+    if with_notes then
+        p.pages_seen = #(c.seen_pages or {})
+        p.notes      = UtilsNotes.forPrompt(c.obs_notes)
+    end
+    return p
+end
 
 -- Find a character in a list by name or alias match.
 -- Exact matches are tried first across the whole list; partial (bidirectional substring)
@@ -158,8 +178,131 @@ end
 -- Placeholder convention for characters encountered before their name is known
 -- (see DEFAULT_UNNAMED_MATCH_PROMPT in gemini_client.lua), e.g. "Unnamed Girl",
 -- "Unnamed Soldier".
-local function isUnnamedPlaceholder(low)
+function UtilsCharacter.isUnnamedPlaceholder(low)
     return low:match("^unnamed%f[%A]") ~= nil
+end
+
+-- Drop aliases that describe rather than name someone ("the old Duke", "the bright
+-- twin"). "the Hound" stays: everything after the article is capitalised.
+function UtilsCharacter.dropDescriptiveAliases(aliases)
+    local result = {}
+    for _, alias in ipairs(aliases) do
+        local descriptive = false
+        for word in (alias:match("^[Tt]he%s+(.+)$") or ""):gmatch("%S+") do
+            if word:match("^%l") and word ~= "of" and word ~= "the" then descriptive = true end
+        end
+        if not descriptive then table.insert(result, alias) end
+    end
+    return result
+end
+
+local ROLE_RANK = { minor = 1, supporting = 2, antagonist = 3, protagonist = 3 }
+
+-- A role may be promoted or corrected sideways, never demoted.
+function UtilsCharacter.mergeRole(current, incoming)
+    local rank = ROLE_RANK[(incoming or ""):lower()]
+    if not rank or (ROLE_RANK[(current or ""):lower()] or 0) > rank then return current or incoming end
+    return incoming
+end
+
+-- Apply one cleaned profile to its record, in place. Cleanup output is authoritative:
+-- lists replace the saved ones (a union would resurrect the duplicates it just merged)
+-- and personality may come back empty when nothing in it was a real trait. A promoted
+-- name keeps the old one as an alias.
+function UtilsCharacter.applyCleanup(record, cleaned)
+    local old_name = record.name
+    if type(cleaned.aliases) == "table" then record.aliases = cleaned.aliases end
+    if type(cleaned.name) == "string" and cleaned.name ~= "" and cleaned.name ~= old_name then
+        local aliases = { old_name }
+        for _, a in ipairs(record.aliases or {}) do
+            if a ~= "" and a ~= cleaned.name and a ~= old_name then table.insert(aliases, a) end
+        end
+        record.name, record.aliases = cleaned.name, aliases
+    end
+    UtilsShared.overlayFields(record, cleaned, { physical_description = "string", background = "string" })
+    record.role = UtilsCharacter.mergeRole(record.role, cleaned.role)
+    if type(cleaned.personality) == "string" then record.personality = cleaned.personality end
+    for _, field in ipairs({ "relationships", "identity_tags" }) do
+        if type(cleaned[field]) == "table" then record[field] = cleaned[field] end
+    end
+    if type(cleaned.defining_moments) == "table" and #cleaned.defining_moments > 0 then
+        record.defining_moments = cleaned.defining_moments
+    end
+    record.needs_cleanup = nil
+end
+
+-- Apply a batch cleanup response to the loaded records, in place. A profile is matched
+-- by name, or by alias when cleanup promoted a fuller name. Returns true if any matched.
+function UtilsCharacter.applyCleanupBatch(records, cleaned)
+    local index   = UtilsShared.indexByName(records)
+    local changed = false
+    for _, profile in ipairs(cleaned) do
+        local record = type(profile) == "table" and type(profile.name) == "string"
+            and records[index[profile.name:lower()]]
+        if record then
+            UtilsCharacter.applyCleanup(record, profile)
+            changed = true
+        end
+    end
+    return changed
+end
+
+-- Name plus what identifies the character, for telling Gemini who is known without
+-- sending the whole profile: "Mary Vane (Steward; House Vane)".
+function UtilsCharacter.nameWithIdentity(c)
+    local parts = {}
+    if c.occupation and c.occupation ~= "" then table.insert(parts, c.occupation) end
+    for i, tag in ipairs(c.identity_tags or {}) do
+        if i <= 3 then table.insert(parts, tag) end
+    end
+    if #parts == 0 then return c.name end
+    return c.name .. " (" .. table.concat(parts, "; ") .. ")"
+end
+
+-- The last sentence of a background when it is a "currently ..." one, reduced to a form
+-- that compares across characters. Returns the key and the text before that sentence.
+local function currentSituation(background)
+    local before, last = (background or ""):match("^(.-)([^%.!?]+[%.!?]?)%s*$")
+    if not last or not last:lower():find("currently", 1, true) then return nil end
+    return last:lower():gsub("^%s*%S+%s+", ""):gsub("%p", ""), (before:gsub("%s+$", ""))
+end
+
+-- Drop "currently ..." sentences that later sentences have overtaken. The last known
+-- situation closes a background, so one further up is a leftover from an earlier page.
+function UtilsCharacter.dropOvertakenSituations(background)
+    local sentences = {}
+    for sentence in (background .. " "):gmatch("(.-[%.!?])%s+") do table.insert(sentences, sentence) end
+    if #sentences < 2 or not background:match("[%.!?]%s*$") then return background end
+    local kept = {}
+    for i, sentence in ipairs(sentences) do
+        if i == #sentences or not sentence:lower():find("currently", 1, true) then table.insert(kept, sentence) end
+    end
+    return table.concat(kept, " ")
+end
+
+-- Blank out a closing "currently ..." sentence in an incoming background when two other
+-- characters already have the same one: it describes the setting, not this person.
+function UtilsCharacter.dropSharedSituation(incoming, characters)
+    local key, before = currentSituation(incoming.background)
+    if not key or before == "" then return end
+    local holders = 0
+    for _, c in ipairs(characters) do
+        if (c.name or ""):lower() ~= incoming.name:lower() and currentSituation(c.background) == key then
+            holders = holders + 1
+        end
+    end
+    if holders >= 2 then incoming.background = before end
+end
+
+-- Split records into "Unnamed ..." placeholders and named characters.
+-- Returns: unnamed array, named array
+function UtilsCharacter.splitPlaceholders(characters)
+    local unnamed, named = {}, {}
+    for _, c in ipairs(characters) do
+        local is_placeholder = UtilsCharacter.isUnnamedPlaceholder((c.name or ""):lower())
+        table.insert(is_placeholder and unnamed or named, c)
+    end
+    return unnamed, named
 end
 
 -- Returns true when two already-lowercased names are similar enough to be duplicates.
@@ -174,7 +317,7 @@ function UtilsCharacter.namesAreSimilar(a_low, b_low)
     -- sharesSignificantWord() below and spam a conflict prompt on every new unnamed
     -- character. Mirrors the AI-powered unnamed-match prompt's own rule: "Never
     -- match two unnamed characters together."
-    if isUnnamedPlaceholder(a_low) and isUnnamedPlaceholder(b_low) then return false end
+    if UtilsCharacter.isUnnamedPlaceholder(a_low) and UtilsCharacter.isUnnamedPlaceholder(b_low) then return false end
     -- Compare with honorifics removed so a shared rank ("Duke Carl"/"Duke John")
     -- is neither close in edit distance nor a shared name word.
     local a_core, b_core = stripLeadingTitles(a_low), stripLeadingTitles(b_low)
@@ -186,12 +329,39 @@ function UtilsCharacter.namesAreSimilar(a_low, b_low)
     return sharesSignificantWord(a_low, b_low) or coreWordsContained(a_low, b_low)
 end
 
+-- One-word titles: an alias like "Warden" says what a placeholder is, not who.
+local TITLES = {}
+for w in ([[warden captain princess prince king queen lord lady sir master mistress doctor
+    father mother brother sister uncle aunt priest teacher marshal general]]):gmatch("%S+") do TITLES[w] = true end
+
+-- A response often keeps a placeholder's name and files the newly revealed real name
+-- under aliases. Swap the two, so the record is renamed when it is merged. Names that
+-- already belong to somebody are left alone: that is for the reader to confirm.
+local function promoteRevealedNames(existing, incoming)
+    local index = UtilsShared.indexByName(existing)
+    for _, c in ipairs(incoming) do
+        if UtilsCharacter.isUnnamedPlaceholder((c.name or ""):lower()) then
+            for i, alias in ipairs(c.aliases or {}) do
+                local low = alias:lower()
+                local owner = existing[index[low]]
+                if alias:match("^%u") and not alias:find("%s%l") and not TITLES[low]
+                    and not UtilsCharacter.isUnnamedPlaceholder(low)
+                    and (not owner or owner.name:lower() == c.name:lower()) then
+                    c.name, c.aliases[i] = alias, c.name
+                    break
+                end
+            end
+        end
+    end
+end
+
 -- Rewrite incoming characters whose name is a known ALIAS of an existing
 -- character (not its canonical name) to use the canonical name, keeping the
 -- incoming spelling and the existing aliases as aliases. merge() replaces a
 -- record wholesale, so without this an alias hit would rename the character
 -- to the alias and drop its aliases. Mutates and returns `incoming`.
 function UtilsCharacter.canonicalizeAliasHits(existing, incoming)
+    promoteRevealedNames(existing, incoming)
     local by_name, by_alias = {}, {}
     for _, ex_c in ipairs(existing) do
         by_name[(ex_c.name or ""):lower()] = true
@@ -202,7 +372,10 @@ function UtilsCharacter.canonicalizeAliasHits(existing, incoming)
     for _, c in ipairs(incoming) do
         local low = (c.name or ""):lower()
         local ex_c = by_alias[low]
-        if ex_c and not by_name[low] then
+        -- A real name found on a placeholder is kept, so the merge renames the placeholder
+        local reveals_name = ex_c and UtilsCharacter.isUnnamedPlaceholder((ex_c.name or ""):lower())
+            and not UtilsCharacter.isUnnamedPlaceholder(low) and not TITLES[low]
+        if ex_c and not by_name[low] and not reveals_name then
             local aliases, seen = {}, {}
             local function add(a)
                 if a and a ~= "" and a:lower() ~= (ex_c.name or ""):lower() and not seen[a:lower()] then
@@ -258,9 +431,12 @@ end
 -- Collapse near-duplicate names within a single incoming batch before DB insertion.
 -- Merges the second into the first (fills in missing fields), returns deduped list.
 -- distinct_pairs (optional): set of pairKey() strings; those pairs are never collapsed.
-function UtilsCharacter.deduplicateIncoming(chars, distinct_pairs)
+-- known_names: optional set of lowercase names already in the DB. Two of those are
+-- separate people however alike their names are, e.g. relatives sharing a surname.
+function UtilsCharacter.deduplicateIncoming(chars, distinct_pairs, known_names)
     if #chars < 2 then return chars end
     distinct_pairs = distinct_pairs or {}
+    known_names    = known_names or {}
     local removed = {}
     for i = 1, #chars do
         if not removed[i] then
@@ -271,6 +447,7 @@ function UtilsCharacter.deduplicateIncoming(chars, distinct_pairs)
                     local b     = chars[j]
                     local b_low = (b.name or ""):lower()
                     if UtilsCharacter.namesAreSimilar(a_low, b_low)
+                        and not (known_names[a_low] and known_names[b_low])
                         and not distinct_pairs[UtilsCharacter.pairKey(a_low, b_low)] then
                         if (a.role == nil or a.role == "") and b.role and b.role ~= "" then
                             a.role = b.role

@@ -118,7 +118,7 @@ function UICharacter.handleIncomingConflicts(plugin, book_id, new_chars, on_done
     new_chars = kept
 
     local distinct_pairs = plugin.db:loadDistinctPairs(book_id)
-    new_chars = UtilsCharacter.deduplicateIncoming(new_chars, distinct_pairs)
+    new_chars = UtilsCharacter.deduplicateIncoming(new_chars, distinct_pairs, char_set)
     UtilsCharacter.canonicalizeAliasHits(existing, new_chars)
     local conflicts = UtilsCharacter.findIncomingConflicts(existing, new_chars, distinct_pairs)
     if #conflicts == 0 then on_done(new_chars); return end
@@ -130,7 +130,7 @@ function UICharacter.handleIncomingConflicts(plugin, book_id, new_chars, on_done
         for _, conflict in ipairs(conflicts) do
             local new_c = conflict.new_char
             local ex_c  = conflict.existing_char
-            plugin.db:enrichCharacter(book_id, ex_c.name, new_c, page_num)
+            plugin.db:enrichCharacter(book_id, ex_c.name, new_c, page_num, new_chars)
             table.insert(enriched_names, ex_c.name)
             conflict_set[(new_c.name or ""):lower()] = true
         end
@@ -186,42 +186,7 @@ function UICharacter.handleIncomingConflicts(plugin, book_id, new_chars, on_done
 
         if cleaned and type(cleaned) == "table" then
             local all_chars = plugin.db:load(book_id)
-            local changed   = false
-            for i, cc in ipairs(cleaned) do
-                if cc.name then
-                    local apply_msg = InfoMessage:new{
-                        text = "Applying cleanup " .. i .. "/" .. #cleaned .. ": " .. cc.name .. "..."
-                    }
-                    UIManager:show(apply_msg)
-                    UIManager:forceRePaint()
-                    for _, orig in ipairs(all_chars) do
-                        local match = orig.name == cc.name
-                        if not match then
-                            for _, alias in ipairs(orig.aliases or {}) do
-                                if alias == cc.name then match = true; break end
-                            end
-                        end
-                        if match then
-                            if cc.name ~= orig.name                  then orig.name              = cc.name              end
-                            if type(cc.aliases) == "table"           then orig.aliases            = cc.aliases           end
-                            if cc.physical_description ~= nil        then orig.physical_description = cc.physical_description end
-                            if cc.personality          ~= nil        then orig.personality        = cc.personality        end
-                            if cc.background           ~= nil        then orig.background         = cc.background         end
-                            if cc.role and cc.role ~= ""             then orig.role               = cc.role               end
-                            if type(cc.relationships)  == "table"    then orig.relationships      = cc.relationships      end
-                            if type(cc.identity_tags)  == "table"    then orig.identity_tags      = cc.identity_tags      end
-                            -- Cleanup output is authoritative for defining_moments: unioning with
-                            -- the originals would resurrect the near-duplicates it just merged.
-                            if type(cc.defining_moments) == "table" and #cc.defining_moments > 0  then orig.defining_moments = cc.defining_moments end
-                            orig.needs_cleanup = nil
-                            changed = true
-                            break
-                        end
-                    end
-                    UIManager:close(apply_msg)
-                end
-            end
-            if changed then plugin.db:save(book_id, all_chars) end
+            if UtilsCharacter.applyCleanupBatch(all_chars, cleaned) then plugin.db:save(book_id, all_chars) end
         else
             logger.warn("KoCharacters: batch cleanup failed: " .. tostring(call_err or err))
         end
@@ -234,7 +199,7 @@ function UICharacter.handleIncomingConflicts(plugin, book_id, new_chars, on_done
             for new_name_low, ex_name in pairs(to_enrich) do
                 for _, c in ipairs(new_chars) do
                     if (c.name or ""):lower() == new_name_low then
-                        plugin.db:enrichCharacter(book_id, ex_name, c, page_num)
+                        plugin.db:enrichCharacter(book_id, ex_name, c, page_num, new_chars)
                         break
                     end
                 end
@@ -1023,42 +988,7 @@ function UICharacter.onCleanupAllCharacters(plugin)
             end, working_msg)
             if not cleaned then return end
 
-            if cleaned and type(cleaned) == "table" then
-                for idx, cc in ipairs(cleaned) do
-                    if cc.name then
-                        local apply_msg = InfoMessage:new{
-                            text = "Applying cleanup " .. (i + idx - 1) .. "/" .. total .. ": " .. cc.name .. "..."
-                        }
-                        UIManager:show(apply_msg)
-                        UIManager:forceRePaint()
-                        for _, orig in ipairs(all_chars) do
-                            -- Match by name, or by alias (handles name promotion cases)
-                            local match = orig.name == cc.name
-                            if not match then
-                                for _, alias in ipairs(orig.aliases or {}) do
-                                    if alias == cc.name then match = true; break end
-                                end
-                            end
-                            if match then
-                                if cc.name ~= orig.name                  then orig.name              = cc.name              end
-                                if type(cc.aliases) == "table"           then orig.aliases            = cc.aliases           end
-                                if cc.physical_description ~= nil        then orig.physical_description = cc.physical_description end
-                                if cc.personality          ~= nil        then orig.personality        = cc.personality        end
-                                if cc.background           ~= nil        then orig.background         = cc.background         end
-                                if cc.role and cc.role ~= ""             then orig.role               = cc.role               end
-                                if type(cc.relationships)  == "table"    then orig.relationships      = cc.relationships      end
-                                if type(cc.identity_tags)  == "table"    then orig.identity_tags      = cc.identity_tags      end
-                                -- Cleanup output is authoritative for defining_moments: unioning with
-                                -- the originals would resurrect the near-duplicates it just merged.
-                                if type(cc.defining_moments) == "table" and #cc.defining_moments > 0  then orig.defining_moments = cc.defining_moments end
-                                orig.needs_cleanup = nil
-                                changed = true; break
-                            end
-                        end
-                        UIManager:close(apply_msg)
-                    end
-                end
-            end
+            if UtilsCharacter.applyCleanupBatch(all_chars, cleaned) then changed = true end
 
             i = i + BATCH_SIZE
             if i <= total then
@@ -1230,10 +1160,7 @@ function UICharacter.onDetectUnnamedMatches(plugin, book_id, on_done)
 
     local all_chars = plugin.db:load(book_id)
 
-    local unnamed, named = {}, {}
-    for _, c in ipairs(all_chars) do
-        table.insert(c.name:match("^Unnamed") and unnamed or named, toSlimChar(c))
-    end
+    local unnamed, named = UtilsCharacter.splitPlaceholders(all_chars)
 
     if #unnamed == 0 then
         if on_done then on_done() end
@@ -1248,29 +1175,32 @@ function UICharacter.onDetectUnnamedMatches(plugin, book_id, on_done)
     local groups = UIShared.callApi(plugin, function()
         return client:detectUnnamedMatches(unnamed, named, plugin:getUnnamedMatchPrompt())
     end, detect_msg)
-    if not groups or #groups == 0 then
-        if on_done then on_done() end
-        return
-    end
+    UICharacter.promptUnnamedMatches(plugin, book_id, groups, on_done)
+end
 
-    -- Validate: keep must be a named character, absorb must be an unnamed one
-    local name_set, unnamed_set = {}, {}
-    for _, c in ipairs(all_chars) do
-        if c.name:match("^Unnamed") then
-            unnamed_set[c.name] = true
-        else
-            name_set[c.name] = true
-        end
-    end
+-- Ask the reader about each proposed placeholder match. Pairs they reject are
+-- remembered and never proposed again; says nothing when there is nothing to ask.
+-- groups: array of { keep, absorb, reason } from GeminiClient:detectUnnamedMatches
+function UICharacter.promptUnnamedMatches(plugin, book_id, groups, on_done)
+    local unnamed, named = UtilsCharacter.splitPlaceholders(plugin.db:load(book_id))
+    local unnamed_set, name_set = {}, {}
+    for _, c in ipairs(unnamed) do unnamed_set[c.name] = true end
+    for _, c in ipairs(named)   do name_set[c.name]    = true end
+    local distinct_pairs = plugin.db:loadDistinctPairs(book_id)
 
     local valid_groups = {}
-    for _, g in ipairs(groups) do
-        if g.keep and name_set[g.keep] and type(g.absorb) == "table" and #g.absorb > 0 then
-            local valid = true
+    for _, g in ipairs(groups or {}) do
+        if type(g) == "table" and name_set[g.keep] and type(g.absorb) == "table" then
+            local absorb = {}
             for _, a in ipairs(g.absorb) do
-                if not unnamed_set[a] then valid = false; break end
+                if unnamed_set[a] and not distinct_pairs[UtilsCharacter.pairKey(a, g.keep)] then
+                    table.insert(absorb, a)
+                    unnamed_set[a] = nil   -- one match per placeholder
+                end
             end
-            if valid then table.insert(valid_groups, g) end
+            if #absorb > 0 then
+                table.insert(valid_groups, { keep = g.keep, absorb = absorb, reason = g.reason })
+            end
         end
     end
 
@@ -1286,6 +1216,7 @@ function UICharacter.onDetectUnnamedMatches(plugin, book_id, on_done)
         if group_idx > #valid_groups then
             if merged_count > 0 then
                 plugin:appendActivityLog(book_id, "Resolved " .. merged_count .. " unnamed character(s)")
+                plugin.underline:onDataChanged()
                 plugin:showMsg(merged_count .. " unnamed character(s) merged.", 4)
             end
             if on_done then on_done() end
@@ -1308,7 +1239,9 @@ function UICharacter.onDetectUnnamedMatches(plugin, book_id, on_done)
         UIManager:show(ConfirmBox:new{
             text        = confirm_text,
             ok_text     = "Merge",
-            cancel_text = "Skip",
+            cancel_text = "Not the same",
+            dismissable = false,   -- a stray tap must not count as a "no"
+            flush_events_on_show = true,   -- appears mid-reading: swallow a page-turn tap
             ok_callback = function()
                 for _, src in ipairs(g.absorb) do
                     plugin.db:mergeCharacters(book_id, src, g.keep)
@@ -1317,6 +1250,9 @@ function UICharacter.onDetectUnnamedMatches(plugin, book_id, on_done)
                 applyNext()
             end,
             cancel_callback = function()
+                for _, src in ipairs(g.absorb) do
+                    plugin.db:markDistinctPair(book_id, src, g.keep)
+                end
                 applyNext()
             end,
         })
@@ -1356,6 +1292,7 @@ function UICharacter.onReanalyzeCharacter(plugin, book_id, char)
     end
 
     local reanalyze_page = plugin:getCurrentPage()
+    plugin.extraction:_prepareNotes(characters, reanalyze_page, page_text)
     plugin.db:merge(book_id, characters, reanalyze_page)
     plugin:appendActivityLog(book_id, 'Re-analyzed "' .. char.name .. '" (p.' .. (reanalyze_page or "?") .. ")")
     plugin:showMsg('"' .. char.name .. '" updated.', 3)
@@ -1419,44 +1356,7 @@ function UICharacter.onCleanCharacter(plugin, book_id, char_name)
     end, working_msg)
     if not result then return end
 
-    local new_name = result.name
-    if new_name and new_name ~= "" and new_name ~= char.name then
-        -- Name promotion: remove new name from aliases, add old name to aliases
-        local old_name = char.name
-        local alias_set = {}
-        for _, a in ipairs(result.aliases or char.aliases or {}) do
-            if a ~= "" and a ~= new_name then alias_set[a] = true end
-        end
-        alias_set[old_name] = true
-        local new_aliases = {}
-        for a in pairs(alias_set) do table.insert(new_aliases, a) end
-        char.name    = new_name
-        char.aliases = new_aliases
-    elseif type(result.aliases) == "table" then
-        char.aliases = result.aliases
-    end
-    if result.physical_description and result.physical_description ~= "" then
-        char.physical_description = result.physical_description
-    end
-    if result.personality and result.personality ~= "" then
-        char.personality = result.personality
-    end
-    if result.background and result.background ~= "" then
-        char.background = result.background
-    end
-    if result.role and result.role ~= "" then char.role = result.role end
-    if type(result.relationships) == "table" then
-        char.relationships = result.relationships
-    end
-    if type(result.identity_tags) == "table" then
-        char.identity_tags = result.identity_tags
-    end
-    -- Cleanup output is authoritative for defining_moments: unioning with
-    -- the originals would resurrect the near-duplicates it just merged.
-    if type(result.defining_moments) == "table" and #result.defining_moments > 0 then
-        char.defining_moments = result.defining_moments
-    end
-    char.needs_cleanup = nil
+    UtilsCharacter.applyCleanup(char, result)
 
     -- updateCharacter matches by char_name (original), replaces with char (may have new name)
     plugin.db:updateCharacter(book_id, char_name, char)

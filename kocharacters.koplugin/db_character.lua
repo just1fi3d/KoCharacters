@@ -7,6 +7,7 @@ local util           = require("util")
 local logger         = require("logger")
 local UtilsCharacter = require("utils_character")
 local UtilsShared    = require("utils_shared")
+local UtilsNotes     = require("utils_notes")
 
 local _id_seq = 0
 local function generateId()
@@ -129,11 +130,9 @@ local function normalizeRelationships(characters)
     for _, c in ipairs(characters) do
         if c.relationships then
             local norm = {}
-            local seen_names = {}
             for _, r in ipairs(c.relationships) do
-                local name_part, rel_part = r:match("^(.-)%s*%((.-)%)%s*$")
-                if name_part and rel_part then
-                    name_part = name_part:match("^%s*(.-)%s*$")
+                local name_part, rel_part = UtilsShared.splitRelation(r)
+                if name_part then
                     local name_lower = name_part:lower()
                     local full_name
                     if exact_names[name_lower] then
@@ -143,75 +142,126 @@ local function normalizeRelationships(characters)
                     else
                         full_name = UtilsShared.expandPartialName(name_lower, characters) or name_part
                     end
-                    local key = full_name:lower()
-                    if not seen_names[key] then
-                        seen_names[key] = true
+                    if full_name:lower() ~= (c.name or ""):lower() then   -- nobody is their own sister
                         table.insert(norm, full_name .. " (" .. rel_part .. ")")
                     end
                 elseif r ~= "" then
                     table.insert(norm, r)
                 end
             end
-            c.relationships = norm
+            -- Expansion can leave two entries for one person; keep the specific label
+            c.relationships = UtilsShared.mergeRelations(norm)
+        end
+    end
+end
+
+-- Profile fields an extraction response may set. Everything else on a record (id,
+-- user_notes, seen_pages, unlocked, needs_cleanup, ...) belongs to the plugin and is
+-- never taken from, or lost to, a response.
+local SYNTHESIS_FIELDS = {
+    occupation = "string", physical_description = "string", personality = "string",
+    background = "string", identity_tags = "table",
+}
+
+-- A "minor" character recorded on this many pages is clearly not incidental.
+local SUPPORTING_AFTER_PAGES = 15
+
+local function promoteFrequentCharacter(c)
+    if c.role == "minor" and #(c.seen_pages or {}) >= SUPPORTING_AFTER_PAGES then
+        c.role = "supporting"
+    end
+end
+
+-- Returns a taken(lower_alias) predicate: true when the alias is the name or alias
+-- of a character other than `owner`.
+local function aliasTaken(characters, owner)
+    local others = {}
+    for _, c in ipairs(characters) do
+        if c ~= owner then table.insert(others, c) end
+    end
+    local idx = UtilsShared.indexByName(others)
+    return function(low) return idx[low] ~= nil end
+end
+
+-- was_sent: whether the record's own notes were part of the request
+local function applyNotes(record, incoming, page_num, was_sent)
+    record.obs_notes = UtilsNotes.apply(record.obs_notes, incoming.new_notes,
+        incoming.seen_notes, page_num, incoming.notes_chapter, was_sent)
+end
+
+-- When a page reveals who a placeholder is, Gemini returns the real name with the
+-- placeholder's name as an alias. Returns the index of that placeholder, or nil.
+local function placeholderFor(existing, incoming)
+    if UtilsCharacter.isUnnamedPlaceholder(incoming.name:lower()) then return nil end
+    for _, alias in ipairs(incoming.aliases or {}) do
+        for i, c in ipairs(existing) do
+            if c.name:lower() == alias:lower() and UtilsCharacter.isUnnamedPlaceholder(alias:lower()) then return i end
         end
     end
 end
 
 -- Merge new characters into the existing DB.
--- Existing characters whose name matches are updated (replaced); new names are appended.
+-- A match (by name or alias) is updated on top of the saved record, so anything the
+-- response omits or leaves blank is kept; new names are appended.
 -- Returns: merged list, count of newly added
 function CharacterDB:merge(book_md5, new_characters, page_num)
-    local existing = self:load(book_md5)
-
-    -- Build index: lowercased name/alias -> position in existing list
-    local name_to_idx = {}
-    for i, c in ipairs(existing) do
-        if c.name then name_to_idx[c.name:lower()] = i end
-        if c.aliases then
-            for _, alias in ipairs(c.aliases) do
-                if alias ~= "" then name_to_idx[alias:lower()] = i end
-            end
-        end
-    end
+    local existing    = self:load(book_md5)
+    local name_to_idx = UtilsShared.indexByName(existing)
 
     local added = 0
     local changed = false
+    local pending_aliases = {}
     for _, c in ipairs(new_characters) do
-        if c.name then
-            local idx = name_to_idx[c.name:lower()]
+        if type(c.name) == "string" and c.name ~= "" then
+            UtilsCharacter.dropSharedSituation(c, existing)
+            local idx = name_to_idx[c.name:lower()] or placeholderFor(existing, c)
+            local record
             if idx then
-                local id          = existing[idx].id                     -- preserve stable ID
-                local notes       = existing[idx].user_notes             -- never overwrite user notes
-                local first_seen  = existing[idx].first_seen_page        -- set once, never updated
-                local first_quote = existing[idx].first_appearance_quote -- set once, never updated
-                local prev_moments = existing[idx].defining_moments or {}
-                existing[idx] = c
-                existing[idx].id = id or generateId()
-                if notes       and notes ~= ""       then existing[idx].user_notes          = notes       end
-                if first_seen                        then existing[idx].first_seen_page      = first_seen  end
-                if first_quote and first_quote ~= "" then existing[idx].first_appearance_quote = first_quote end
-                if page_num                          then existing[idx].last_seen_page       = page_num    end
-                existing[idx].seen_pages       = UtilsShared.addSeenPage(existing[idx].seen_pages, page_num)
-                existing[idx].defining_moments = UtilsShared.unionArrays(prev_moments, existing[idx].defining_moments)
-                local rel_seen, deduped_rels = {}, {}
-                for _, r in ipairs(existing[idx].relationships or {}) do
-                    if r ~= "" and not rel_seen[r] then
-                        rel_seen[r] = true
-                        table.insert(deduped_rels, r)
-                    end
+                record = existing[idx]
+                if UtilsCharacter.isUnnamedPlaceholder(record.name:lower()) then
+                    record.name = c.name
+                    name_to_idx[c.name:lower()] = idx
                 end
-                existing[idx].relationships = deduped_rels
-                changed = true
+                UtilsShared.overlayFields(record, c, SYNTHESIS_FIELDS)
+                record.role             = UtilsCharacter.mergeRole(record.role, c.role)
+                record.relationships    = UtilsShared.mergeRelations(record.relationships, c.relationships)
+                record.defining_moments = UtilsShared.unionArrays(record.defining_moments, c.defining_moments)
+                if not record.first_appearance_quote or record.first_appearance_quote == "" then
+                    record.first_appearance_quote = c.first_appearance_quote
+                end
+                record.first_seen_page = record.first_seen_page or page_num
+                if page_num then record.last_seen_page = page_num end
+                if c.unlocked then record.unlocked = true end
             else
-                c.id = generateId()
-                if page_num then c.first_seen_page = page_num; c.last_seen_page = page_num end
-                c.seen_pages = UtilsShared.addSeenPage(nil, page_num)
-                table.insert(existing, c)
+                record = {}
+                for k, v in pairs(c) do record[k] = v end
+                record.new_notes, record.seen_notes, record.notes_chapter = nil, nil, nil
+                record.id        = generateId()
+                record.aliases   = {}
+                record.obs_notes = nil
+                record.seen_pages = nil
+                if page_num then record.first_seen_page = page_num; record.last_seen_page = page_num end
+                table.insert(existing, record)
                 name_to_idx[c.name:lower()] = #existing
                 added = added + 1
-                changed = true
             end
+            record.seen_pages = UtilsShared.addSeenPage(record.seen_pages, page_num)
+            applyNotes(record, c, page_num, idx ~= nil)
+            promoteFrequentCharacter(record)
+            local aliases = {}
+            for _, a in ipairs(c.aliases or {}) do
+                if not UtilsCharacter.isUnnamedPlaceholder(a:lower()) then table.insert(aliases, a) end
+            end
+            table.insert(pending_aliases, { record = record, aliases = aliases })
+            changed = true
         end
+    end
+
+    -- Aliases last, once every name in this batch is known: an alias that already
+    -- identifies somebody else is dropped (e.g. a nickname A uses for B landing on A).
+    for _, p in ipairs(pending_aliases) do
+        p.record.aliases = UtilsShared.addAliases(
+            p.record.aliases, p.aliases, aliasTaken(existing, p.record))
     end
 
     if changed then
@@ -269,12 +319,8 @@ function CharacterDB:mergeCharacters(book_md5, source_name, target_name)
     for a in pairs(alias_set) do table.insert(merged_aliases, a) end
 
 
-    -- Relationships: union
-    local rel_set = {}
-    for _, r in ipairs(target.relationships or {}) do if r ~= "" then rel_set[r] = true end end
-    for _, r in ipairs(source.relationships or {}) do if r ~= "" then rel_set[r] = true end end
-    local merged_rels = {}
-    for r in pairs(rel_set) do table.insert(merged_rels, r) end
+    -- Relationships: union by person, target's label preferred unless it is vague
+    local merged_rels = UtilsShared.mergeRelations(source.relationships or {}, target.relationships or {})
 
     -- identity_tags: union of both
     local tag_set = {}
@@ -296,12 +342,6 @@ function CharacterDB:mergeCharacters(book_md5, source_name, target_name)
     end
     table.sort(merged_seen)
 
-    -- Role: prefer a non-unknown value
-    local role = target.role or "unknown"
-    if (role == "unknown" or role == "") and source.role and source.role ~= "unknown" then
-        role = source.role
-    end
-
     -- First appearance quote: keep target's if set
     local quote = target.first_appearance_quote or ""
     if quote == "" then quote = source.first_appearance_quote or "" end
@@ -321,9 +361,18 @@ function CharacterDB:mergeCharacters(book_md5, source_name, target_name)
     target.defining_moments       = merged_moments
     target.seen_pages             = merged_seen
     target.relationships          = merged_rels
-    target.role                   = role
+    target.role                   = UtilsCharacter.mergeRole(target.role, source.role) or "unknown"
     target.first_appearance_quote = quote
     target.user_notes             = merged_notes
+    target.obs_notes              = UtilsNotes.union(target.obs_notes, source.obs_notes)
+    target.first_seen_page        = math.min(target.first_seen_page or math.huge, source.first_seen_page or math.huge)
+    if target.first_seen_page == math.huge then target.first_seen_page = nil end
+    target.last_seen_page         = math.max(target.last_seen_page or 0, source.last_seen_page or 0)
+    if target.last_seen_page == 0 then target.last_seen_page = nil end
+    target.needs_cleanup          = true
+    target.unlocked               = target.unlocked or source.unlocked
+    if not target.occupation or target.occupation == "" then target.occupation = source.occupation end
+    promoteFrequentCharacter(target)
 
     table.remove(characters, source_idx)
     local ok, err = self:save(book_md5, characters)
@@ -336,23 +385,27 @@ end
 
 -- Enrich an existing character with data from an external profile (not in DB)
 -- The external name becomes an alias; all fields are merged.
-function CharacterDB:enrichCharacter(book_md5, existing_name, extra, page_num)
+-- batch: the other characters in the same response; their names cannot become aliases
+function CharacterDB:enrichCharacter(book_md5, existing_name, extra, page_num, batch)
     local characters = self:load(book_md5)
     for _, c in ipairs(characters) do
         if c.name == existing_name then
             local alias_set = {}
             for _, a in ipairs(c.aliases   or {}) do if a ~= "" then alias_set[a] = true end end
-            for _, a in ipairs(extra.aliases or {}) do if a ~= "" then alias_set[a] = true end end
+            local taken = aliasTaken(characters, c)
+            local batch_names = {}
+            for _, other in ipairs(batch or {}) do
+                if other ~= extra and other.name then batch_names[other.name:lower()] = true end
+            end
+            for _, a in ipairs(extra.aliases or {}) do
+                if a ~= "" and not taken(a:lower()) and not batch_names[a:lower()] then alias_set[a] = true end
+            end
             if extra.name and extra.name ~= existing_name then alias_set[extra.name] = true end
             local merged_aliases = {}
             for a in pairs(alias_set) do table.insert(merged_aliases, a) end
 
 
-            local rel_set = {}
-            for _, r in ipairs(c.relationships   or {}) do if r ~= "" then rel_set[r] = true end end
-            for _, r in ipairs(extra.relationships or {}) do if r ~= "" then rel_set[r] = true end end
-            local merged_rels = {}
-            for r in pairs(rel_set) do table.insert(merged_rels, r) end
+            local merged_rels = UtilsShared.mergeRelations(c.relationships, extra.relationships)
 
             -- identity_tags: union
             local tag_set = {}
@@ -364,11 +417,6 @@ function CharacterDB:enrichCharacter(book_md5, existing_name, extra, page_num)
             -- defining_moments: append incoming to existing (never overwrite)
             local merged_moments = UtilsShared.unionArrays(c.defining_moments, extra.defining_moments)
 
-            local role = c.role or "unknown"
-            if (role == "unknown" or role == "") and extra.role and extra.role ~= "unknown" then
-                role = extra.role
-            end
-
             c.aliases              = merged_aliases
             c.identity_tags        = merged_tags
             c.physical_description = mergeText(c.physical_description, extra.physical_description)
@@ -376,12 +424,14 @@ function CharacterDB:enrichCharacter(book_md5, existing_name, extra, page_num)
             c.background           = mergeText(c.background,           extra.background)
             c.defining_moments     = merged_moments
             c.relationships        = merged_rels
-            c.role                 = role
+            c.role                 = UtilsCharacter.mergeRole(c.role, extra.role)
             if (not c.first_appearance_quote or c.first_appearance_quote == "") and extra.first_appearance_quote then
                 c.first_appearance_quote = extra.first_appearance_quote
             end
             if page_num then c.last_seen_page = page_num end
             c.seen_pages    = UtilsShared.addSeenPage(c.seen_pages, page_num)
+            applyNotes(c, extra, page_num, false)
+            promoteFrequentCharacter(c)
             c.needs_cleanup = true
 
             local ok, err = self:save(book_md5, characters)
@@ -512,6 +562,51 @@ end
 
 function CharacterDB:clearScannedPages(book_md5)
     os.remove(self:scannedPath(book_md5))
+end
+
+-- Called when the book is repaginated and stored page numbers no longer line up.
+-- Drops unconfirmed observation notes (rescanning the same scene at a new page number
+-- would otherwise count as a second sighting) and the unnamed-check chapter marker.
+function CharacterDB:clearPageAnchors(book_md5)
+    os.remove(self:unnamedCheckPath(book_md5))
+    local characters, changed = self:load(book_md5), false
+    for _, c in ipairs(characters) do
+        if c.obs_notes then
+            local kept = {}
+            for _, n in ipairs(c.obs_notes) do if n.confirmed then table.insert(kept, n) end end
+            if #kept ~= #c.obs_notes then
+                c.obs_notes = #kept > 0 and kept or nil
+                changed = true
+            end
+        end
+    end
+    if changed then self:save(book_md5, characters) end
+end
+
+-- ---------------------------------------------------------------------------
+-- Unnamed-placeholder check marker: the chapter the last check ran for
+-- ---------------------------------------------------------------------------
+function CharacterDB:unnamedCheckPath(book_md5)
+    return self:bookDir(book_md5) .. "/unnamed_check.json"
+end
+
+-- Start pages of the chapters the unnamed check has covered, as a set.
+-- Returns nil when it has never run for this book.
+function CharacterDB:loadUnnamedCheckedChapters(book_md5)
+    local chapters = readJson(self:unnamedCheckPath(book_md5), {}).chapters
+    if not chapters then return nil end
+    local set = {}
+    for _, chapter in ipairs(chapters) do set[chapter] = true end
+    return set
+end
+
+function CharacterDB:markUnnamedChecked(book_md5, chapter)
+    local chapters = {}
+    for done in pairs(self:loadUnnamedCheckedChapters(book_md5) or {}) do
+        if done ~= chapter then table.insert(chapters, done) end
+    end
+    table.insert(chapters, chapter)
+    writeJson(self:unnamedCheckPath(book_md5), { chapters = chapters })
 end
 
 -- ---------------------------------------------------------------------------

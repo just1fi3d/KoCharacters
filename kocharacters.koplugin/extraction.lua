@@ -14,9 +14,14 @@ local GeminiClient   = require("gemini_client")
 local UtilsCharacter = require("utils_character")
 local UtilsShared    = require("utils_shared")
 local EpubReader     = require("epub_reader")
+local UtilsNotes     = require("utils_notes")
 
 local Extraction = {}
 Extraction.__index = Extraction
+
+-- Words in placeholder names ("Unnamed Man with Red Beard") that say nothing about who
+-- is on the page; matching them would send that profile with almost every request.
+local GENERIC_NAME_WORDS = { unnamed = true, with = true, from = true }
 
 -- Returns true if character c is mentioned in text_lower.
 -- Checks full name, aliases, and individual name tokens (≥4 chars) with word boundaries,
@@ -39,7 +44,7 @@ local function charInText(c, text_lower)
         if alias ~= "" and wordFind(alias:lower()) then return true end
     end
     for token in name_lower:gmatch("%S+") do
-        if #token >= 4 and wordFind(token) then return true end
+        if #token >= 4 and not GENERIC_NAME_WORDS[token] and wordFind(token) then return true end
     end
     return false
 end
@@ -66,6 +71,9 @@ end
 --   show_msg      (function) — shows an InfoMessage toast
 --   append_log    (function) — appends a line to the book's activity log
 --   on_conflicts  (function) — handleIncomingConflicts callback (ui_character, injected to break circular dep)
+--   get_characters_cleanup_prompt (function) — returns current batch cleanup prompt string
+--   get_unnamed_match_prompt (function) — returns current unnamed-match prompt string
+--   on_unnamed_matches (function) — asks the reader about proposed placeholder merges (same reason)
 --   check_warn_duplicates (function) — checkAndWarnDuplicates callback (same reason)
 function Extraction.new(deps)
     local self = setmetatable({}, Extraction)
@@ -86,6 +94,9 @@ function Extraction.new(deps)
     self._append_log      = deps.append_log
     self._on_conflicts    = deps.on_conflicts
     self._check_warn_dups = deps.check_warn_duplicates
+    self._get_characters_cleanup_prompt = deps.get_characters_cleanup_prompt
+    self._get_unnamed_match_prompt = deps.get_unnamed_match_prompt
+    self._on_unnamed_matches       = deps.on_unnamed_matches
     self._on_data_changed = deps.on_data_changed or function() end
     -- Extraction state
     self._auto_extracting  = false
@@ -305,6 +316,7 @@ function Extraction:_checkAndInvalidateScannedPages(book_id)
         logger.info(string.format(
             "KoCharacters: page count changed (%d → %d), cleared scan history",
             stored_count, total_pages))
+        self.db:clearPageAnchors(book_id)
     end
     self.db:saveScannedPageCount(book_id, total_pages)
 end
@@ -490,6 +502,8 @@ function Extraction:_processNextInQueue()
         self:_processCharacterJob(job, book_id)
     elseif job.type == "codex" then
         self:_processCodexJob(job, book_id)
+    elseif job.type == "unnamed" then
+        self:_processUnnamedJob(job, book_id)
     else
         self:_processNextInQueue()
     end
@@ -508,7 +522,7 @@ function Extraction:_buildSkipLists(book_id, text_lower)
     for _, c in ipairs(self.db:load(book_id)) do
         char_names[(c.name or ""):lower()] = true
         if charInText(c, text_lower) then table.insert(chars_in_text, c)
-        else table.insert(skip_names, c.name) end
+        else table.insert(skip_names, UtilsCharacter.nameWithIdentity(c)) end
     end
     for _, e in ipairs(self.db_codex:load(book_id)) do
         if e.name and e.name ~= "" and not char_names[e.name:lower()] then
@@ -525,6 +539,64 @@ function Extraction:_finishJob(job)
         UIManager:scheduleIn(BACKFILL_PACE_SECONDS, function() self_ref:_processNextInQueue() end)
     else
         self:_processNextInQueue()
+    end
+end
+
+-- Request and response file paths for one launch. Never reused: a worker outlives a
+-- timeout or a closed book, and its late reply must not be read as somebody else's.
+function Extraction:_newTempFiles()
+    self._launch_count = (self._launch_count or 0) + 1
+    local base = require("datastorage"):getDataDir() .. "/kocharacters/.async_"
+    local id   = os.time() .. "_" .. self._launch_count .. ".json"
+    return base .. "req_" .. id, base .. "resp_" .. id
+end
+
+-- Send a prepared request file through the background worker and poll for the reply.
+-- Exactly one of the callbacks fires: on_response(size) with the reply waiting in
+-- resp_file (the caller parses and removes it), or on_timeout() with both files gone.
+function Extraction:_launchRequest(client, req_file, resp_file, timeout, on_response, on_timeout)
+    self._curl_req_file, self._curl_resp_file = req_file, resp_file
+    local plugin_dir = debug.getinfo(1, "S").source:sub(2):match("(.+/)")
+    os.execute(string.format(
+        'cd /mnt/us/koreader && ./luajit "%s" "%s" "%s" "%s" >/dev/null 2>&1 &',
+        plugin_dir .. "async_request.lua", req_file, client:asyncExtractUrl(), resp_file))
+
+    local started = os.time()
+    local function poll()
+        self._poll_timer = nil
+        if os.time() - started > timeout then
+            os.remove(req_file)
+            os.remove(resp_file)
+            on_timeout()
+            return
+        end
+        local f = io.open(resp_file, "r")
+        local size = f and f:seek("end") or 0
+        if f then f:close() end
+        if size == 0 then
+            self._poll_timer = poll
+            UIManager:scheduleIn(1.5, poll)
+            return
+        end
+        os.remove(req_file)
+        on_response(size)
+    end
+    self._poll_timer = poll
+    UIManager:scheduleIn(1.5, poll)
+end
+
+-- Page number the chapter containing pageno starts on; identifies the chapter.
+function Extraction:_chapterOf(pageno)
+    return (EpubReader.getChapterRange(self.ui.document, pageno))
+end
+
+-- Prepare the observation notes in a response for storage: tag them with the chapter
+-- they came from and keep only repeat sightings the passage backs up.
+function Extraction:_prepareNotes(characters, pageno, passage)
+    local chapter = self:_chapterOf(pageno)
+    for _, c in ipairs(characters or {}) do
+        c.notes_chapter = chapter
+        c.seen_notes    = UtilsNotes.verifiedIds(c.seen_notes, passage)
     end
 end
 
@@ -556,25 +628,24 @@ function Extraction:_processCharacterJob(job, book_id)
     local function markPending()
         for _, p in ipairs(pages) do self.db:markPagePending(book_id, p) end
     end
+    local function markScanned()
+        for _, p in ipairs(pages) do self.db:markPageScanned(book_id, p) end
+    end
     -- A batch that fails permanently is split into single-page jobs so one bad
     -- response (e.g. truncated JSON from the larger request) cannot skip every page.
-    local function markScanned()
+    local function splitOrSkip()
         if #pages > 1 then
             for i = #pages, 1, -1 do
                 table.insert(self._extract_queue, 1, { type = "character", pageno = pages[i] })
             end
             return
         end
-        for _, p in ipairs(pages) do self.db:markPageScanned(book_id, p) end
+        markScanned()
     end
 
     local skip_names, chars_in_text = self:_buildSkipLists(book_id, page_text:lower())
 
-    local DataStorage    = require("datastorage")
-    local tmp_dir        = DataStorage:getDataDir() .. "/kocharacters"
-    self._curl_req_file  = tmp_dir .. "/.async_req_"  .. tostring(first_page) .. ".json"
-    self._curl_resp_file = tmp_dir .. "/.async_resp_" .. tostring(first_page) .. ".json"
-    os.remove(self._curl_resp_file)
+    self._curl_req_file, self._curl_resp_file = self:_newTempFiles()
 
     local api_key    = self._get_api_key()
     local client     = GeminiClient:new(api_key, self._get_model())
@@ -584,7 +655,7 @@ function Extraction:_processCharacterJob(job, book_id)
 
     if not ok then
         logger.warn("KoCharacters: async buildRequestFile failed: " .. tostring(build_err))
-        markScanned()
+        splitOrSkip()
         self:_finishJob(job)
         return
     end
@@ -597,55 +668,25 @@ function Extraction:_processCharacterJob(job, book_id)
         return
     end
 
-    local url        = client:asyncExtractUrl()
-    local plugin_dir = debug.getinfo(1, "S").source:sub(2):match("(.+/)")
-    local helper     = plugin_dir .. "async_request.lua"
-    local lua_cmd    = string.format(
-        'cd /mnt/us/koreader && ./luajit "%s" "%s" "%s" "%s" >/dev/null 2>&1 &',
-        helper, self._curl_req_file, url, self._curl_resp_file)
     logger.info("KoCharacters: async launch page=" .. tostring(pageno))
-    os.execute(lua_cmd)
-
     self:showScanIndicator()
 
-    local poll_start   = os.time()
     local poll_timeout = (#pages > 1) and 60 or 35
     local page_ref     = pageno
     local book_ref     = book_id
     local resp_file    = self._curl_resp_file
-    local req_file     = self._curl_req_file
     local self_ref     = self
 
-    local function poll()
-        self_ref._poll_timer = nil
+    local function onTimeout()
+        logger.warn("KoCharacters: async poll timeout for page " .. tostring(page_ref))
+        markPending()
+        self_ref:showExtractError()
+        self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": timed out — will retry")
+        self_ref:_finishJob(job)
+    end
 
-        if os.time() - poll_start > poll_timeout then
-            logger.warn("KoCharacters: async poll timeout for page " .. tostring(page_ref))
-            os.remove(req_file)
-            os.remove(resp_file)
-            markPending()
-            self_ref:showExtractError()
-            self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": timed out — will retry")
-            self_ref:_finishJob(job)
-            return
-        end
-
-        local f = io.open(resp_file, "r")
-        if not f then
-            self_ref._poll_timer = function() poll() end
-            UIManager:scheduleIn(1.5, self_ref._poll_timer)
-            return
-        end
-        local size = f:seek("end")
-        f:close()
-        if not size or size == 0 then
-            self_ref._poll_timer = function() poll() end
-            UIManager:scheduleIn(1.5, self_ref._poll_timer)
-            return
-        end
-
+    local function onResponse(size)
         logger.info("KoCharacters: async response ready " .. page_label .. " size=" .. tostring(size))
-        os.remove(req_file)
         local characters, api_err, usage, book_context = client:parseResponseFile(resp_file)
         os.remove(resp_file)
 
@@ -668,7 +709,7 @@ function Extraction:_processCharacterJob(job, book_id)
                     self_ref:_finishJob(job)
                 end
             else
-                markScanned()
+                splitOrSkip()
                 self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": API error — skipped (" .. err_str .. ")")
                 self_ref:_finishJob(job)
             end
@@ -680,15 +721,21 @@ function Extraction:_processCharacterJob(job, book_id)
             self_ref.db:saveBookContext(book_ref, book_context)
         end
 
+        local function finishPage()
+            self_ref:_runCodexEnrichment(book_ref, page_ref, page_text, function()
+                self_ref:_drainCharacterPending(book_ref)
+                self_ref:_queueUnnamedCheck(book_ref, page_ref)
+                self_ref:_finishJob(job)
+            end, nil, pages)
+        end
+
+        self_ref:_prepareNotes(characters, page_ref, page_text)
         markScanned()
         self_ref.db:removePendingPages(book_ref, pages)
 
         if not characters or #characters == 0 then
             self_ref:showExtractedCount(0, page_ref)
-            self_ref:_runCodexEnrichment(book_ref, page_ref, page_text, function()
-                self_ref:_drainCharacterPending(book_ref)
-                self_ref:_finishJob(job)
-            end, nil, pages)
+            finishPage()
             return
         end
 
@@ -701,15 +748,70 @@ function Extraction:_processCharacterJob(job, book_id)
             for _, c in ipairs(characters) do table.insert(_names, c.name or "?") end
             self_ref._append_log(book_ref, "Auto-extract " .. page_label .. ": " .. #characters .. " character(s) found (" .. table.concat(_names, ", ") .. ")")
             self_ref:showExtractedCount(#characters, page_ref)
-            self_ref:_runCodexEnrichment(book_ref, page_ref, page_text, function()
-                self_ref:_drainCharacterPending(book_ref)
-                self_ref:_finishJob(job)
-            end, nil, pages)
+            finishPage()
         end, page_ref, true)
     end
 
-    self._poll_timer = function() poll() end
-    UIManager:scheduleIn(1.5, self._poll_timer)
+    self:_launchRequest(client, self._curl_req_file, resp_file, poll_timeout, onResponse, onTimeout)
+end
+
+-- ---------------------------------------------------------------------------
+-- Unnamed-placeholder check: once per chapter, off the UI thread
+-- ---------------------------------------------------------------------------
+
+-- Queue a check when reading enters a chapter no check has covered. The first chapter
+-- seen is only recorded: there is nothing earlier to match against.
+function Extraction:_queueUnnamedCheck(book_id, pageno)
+    local chapter = self:_chapterOf(pageno)
+    if not chapter then return end
+    local checked = self.db:loadUnnamedCheckedChapters(book_id)
+    if not checked then
+        self.db:markUnnamedChecked(book_id, chapter)
+    elseif not checked[chapter] then
+        for _, job in ipairs(self._extract_queue) do
+            if job.type == "unnamed" then return end
+        end
+        table.insert(self._extract_queue, { type = "unnamed", chapter = chapter })
+    end
+end
+
+-- Asks Gemini whether any "Unnamed ..." placeholder is a now-named character. Silent
+-- unless there is a likely match. On failure the marker is left alone, so the check
+-- runs again after the next page.
+function Extraction:_processUnnamedJob(job, book_id)
+    local unnamed, named = UtilsCharacter.splitPlaceholders(self.db:load(book_id))
+    local function done(completed)
+        if completed then self.db:markUnnamedChecked(book_id, job.chapter) end
+        self:_finishJob(job)
+    end
+    if #unnamed == 0 or #named == 0 then return done(true) end
+    if isScreenSaverActive() or not GeminiClient.isOnline() then return done(false) end
+
+    local req_file, resp_file = self:_newTempFiles()
+    local client = GeminiClient:new(self._get_api_key(), self._get_model())
+    local ok, build_err = client:buildUnnamedMatchRequestFile(
+        req_file, unnamed, named, self._get_unnamed_match_prompt())
+    if not ok then
+        logger.warn("KoCharacters: unnamed check request failed: " .. tostring(build_err))
+        return done(false)
+    end
+
+    self:_launchRequest(client, req_file, resp_file, 60, function()
+        local groups, err, usage = client:parseUnnamedMatchResponseFile(resp_file)
+        os.remove(resp_file)
+        if err then
+            logger.warn("KoCharacters: unnamed check failed: " .. tostring(err))
+            -- A permanent error would otherwise repeat on every page
+            return done(not GeminiClient.isRetryableError(err))
+        end
+        if usage then self._record_usage(usage) end
+        -- Don't draw a dialog over the screensaver; ask again after the next page
+        if #groups > 0 and isScreenSaverActive() then return done(false) end
+        self._on_unnamed_matches(book_id, groups, function() done(true) end)
+    end, function()
+        logger.warn("KoCharacters: unnamed check timed out")
+        done(false)
+    end)
 end
 
 function Extraction:_processCodexJob(job, book_id)
@@ -719,6 +821,8 @@ function Extraction:_processCodexJob(job, book_id)
         if text and #text >= 20 then
             table.insert(pages, p)
             table.insert(texts, text)
+        else
+            self.db_codex:removePendingPage(book_id, p)
         end
     end
     if #pages == 0 then
@@ -741,6 +845,12 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
             self.db_codex:markPagePending(book_id, p)
         end
     end
+    local function clearCodexPending()
+        for _, p in ipairs(pages) do
+            self._codex_pending[p] = nil
+            self.db_codex:removePendingPage(book_id, p)
+        end
+    end
     -- Permanent failure: a batch is retried page by page; a single page is given up on.
     local function markCodexError()
         if #pages > 1 then
@@ -749,9 +859,11 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
             end
         else
             self._codex_error_pages[pageno] = true
+            clearCodexPending()
         end
     end
     if self._codex_error_pages[pageno] then
+        clearCodexPending()
         if on_done then on_done() end
         return
     end
@@ -764,6 +876,7 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
         end
     end
     if #entries == 0 then
+        clearCodexPending()
         if on_done then on_done() end
         return
     end
@@ -772,11 +885,7 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
 
     local api_key     = self._get_api_key()
     local client      = GeminiClient:new(api_key, self._get_model())
-    local DataStorage = require("datastorage")
-    local tmp_dir     = DataStorage:getDataDir() .. "/kocharacters"
-    local req_file    = tmp_dir .. "/.codex_req_"  .. tostring(pageno) .. ".json"
-    local resp_file   = tmp_dir .. "/.codex_resp_" .. tostring(pageno) .. ".json"
-    os.remove(resp_file)
+    local req_file, resp_file = self:_newTempFiles()
 
     local ok, build_err = client:buildCodexRequestFile(req_file, page_text, entries,
         self._get_codex_update_prompt and self._get_codex_update_prompt())
@@ -796,44 +905,22 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
         return
     end
 
-    local url        = client:asyncExtractUrl()
-    local plugin_dir = debug.getinfo(1, "S").source:sub(2):match("(.+/)")
-    local helper     = plugin_dir .. "async_request.lua"
-    local lua_cmd    = string.format(
-        'cd /mnt/us/koreader && ./luajit "%s" "%s" "%s" "%s" >/dev/null 2>&1 &',
-        helper, req_file, url, resp_file)
+    -- On disk as pending until the reply is stored, so closing the book loses nothing
+    for _, p in ipairs(pages) do self.db_codex:markPagePending(book_id, p) end
     logger.info("KoCharacters: codex async launch page=" .. tostring(pageno))
-    os.execute(lua_cmd)
 
-    local poll_start   = os.time()
     local poll_timeout = (#pages > 1) and 60 or 35
     local self_ref     = self
 
-    local function poll()
-        if os.time() - poll_start > poll_timeout then
-            logger.warn("KoCharacters: codex poll timeout page=" .. tostring(pageno))
-            os.remove(req_file)
-            os.remove(resp_file)
-            markCodexPending()
-            self_ref:showExtractError()
-            self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": timed out — will retry")
-            if on_done then on_done() end
-            return
-        end
+    local function onTimeout()
+        logger.warn("KoCharacters: codex poll timeout page=" .. tostring(pageno))
+        markCodexPending()
+        self_ref:showExtractError()
+        self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": timed out — will retry")
+        if on_done then on_done() end
+    end
 
-        local f = io.open(resp_file, "r")
-        if not f then
-            UIManager:scheduleIn(1.5, poll)
-            return
-        end
-        local size = f:seek("end")
-        f:close()
-        if not size or size == 0 then
-            UIManager:scheduleIn(1.5, poll)
-            return
-        end
-
-        os.remove(req_file)
+    local function onResponse()
         local updated, api_err, usage = client:parseCodexResponseFile(resp_file)
         os.remove(resp_file)
 
@@ -863,23 +950,26 @@ function Extraction:_runCodexEnrichment(book_id, pageno, page_text, on_done, ret
         end
 
         if usage then self_ref._record_usage(usage) end
-        for _, p in ipairs(pages) do
-            self_ref._codex_pending[p] = nil
-            self_ref.db_codex:removePendingPage(book_id, p)
-        end
-        if updated and #updated > 0 then
-            self_ref.db_codex:merge(book_id, updated, pageno)
-            self_ref.db_codex:normalizeConnections(book_id, self_ref.db:load(book_id))
-            self_ref:showCodexExtractedCount(#updated, pageno)
-            local _names = {}
-            for _, e in ipairs(updated) do table.insert(_names, e.name or "?") end
-            self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": " .. #updated .. " updated (" .. table.concat(_names, ", ") .. ")")
+        clearCodexPending()
+        local names = self_ref:_applyCodexUpdates(book_id, entries, updated, pageno)
+        if #names > 0 then
+            self_ref:showCodexExtractedCount(#names, pageno)
+            self_ref._append_log(book_id, "Codex auto-enrich p." .. pageno .. ": " .. #names .. " updated (" .. table.concat(names, ", ") .. ")")
         end
         self_ref:_drainCodexPending(book_id)
         if on_done then on_done() end
     end
 
-    UIManager:scheduleIn(1.5, poll)
+    self:_launchRequest(client, req_file, resp_file, poll_timeout, onResponse, onTimeout)
+end
+
+-- Store an enrichment response for the entries that were requested.
+-- Returns the names of the entries that changed.
+function Extraction:_applyCodexUpdates(book_id, requested, updated, pageno)
+    local characters = self.db:load(book_id)
+    local names = self.db_codex:applyEnrichment(book_id, requested, updated, pageno, characters)
+    if #names > 0 then self.db_codex:normalizeConnections(book_id, characters) end
+    return names
 end
 
 -- Re-enqueue character pages that were marked pending (offline or API busy).
@@ -910,7 +1000,6 @@ function Extraction:_drainCodexPending(book_id)
     end
     if #pending == 0 then return end
     self._codex_pending = {}
-    if book_id then self.db_codex:clearPendingPages(book_id) end
     local wanted = {}
     for _, pageno in ipairs(pending) do
         if not self._codex_error_pages[pageno]
@@ -977,6 +1066,7 @@ function Extraction:autoExtract(page_num)
     end
 
     local cur_page = page_num or self:_getCurrentPage()
+    self:_prepareNotes(characters, cur_page, page_text)
     self._on_conflicts(book_id, characters, function(resolved)
         if #resolved > 0 then
             self.db:merge(book_id, resolved, cur_page)
@@ -1089,6 +1179,7 @@ function Extraction:onExtractCurrentPage()
         end
 
         local cur_page = self_ref:_getCurrentPage()
+        self_ref:_prepareNotes(characters, cur_page, page_text)
         self_ref.db:markPageScanned(book_id, cur_page)
         self_ref.db:removePendingPages(book_id, { cur_page })
         self_ref._on_conflicts(book_id, characters, function(resolved)
@@ -1287,34 +1378,15 @@ function Extraction:doChapterScan(book_id, start_page, end_page)
 
             local cleaned, cerr, cusage
             local cok, ccall_err = pcall(function()
-                cleaned, cerr, cusage = client:cleanCharacters(enriched_list)
+                cleaned, cerr, cusage = client:cleanCharacters(
+                    enriched_list, self_ref._get_characters_cleanup_prompt())
             end)
             UIManager:close(cleanup_msg)
             if cok and not cerr then self_ref._record_usage(cusage) end
 
             if cok and not cerr and cleaned and type(cleaned) == "table" then
                 local all_chars = self_ref.db:load(book_id)
-                local changed   = false
-                for i, cc in ipairs(cleaned) do
-                    if cc.name then
-                        local apply_msg = InfoMessage:new{
-                            text = "Applying cleanup " .. i .. "/" .. #cleaned .. "..."
-                        }
-                        UIManager:show(apply_msg)
-                        UIManager:forceRePaint()
-                        for _, orig in ipairs(all_chars) do
-                            if orig.name == cc.name then
-                                if cc.physical_description ~= nil    then orig.physical_description = cc.physical_description end
-                                if cc.personality          ~= nil    then orig.personality          = cc.personality          end
-                                if cc.role and cc.role ~= ""         then orig.role                 = cc.role                 end
-                                if type(cc.relationships) == "table" then orig.relationships        = cc.relationships        end
-                                changed = true; break
-                            end
-                        end
-                        UIManager:close(apply_msg)
-                    end
-                end
-                if changed then self_ref.db:save(book_id, all_chars) end
+                if UtilsCharacter.applyCleanupBatch(all_chars, cleaned) then self_ref.db:save(book_id, all_chars) end
             else
                 logger.warn("KoCharacters: scan cleanup failed: " .. tostring(ccall_err or cerr))
             end
@@ -1396,6 +1468,7 @@ function Extraction:doChapterScan(book_id, start_page, end_page)
             logger.warn("KoCharacters: batch " .. batch_num .. " api: " .. err_str)
             self_ref._append_log(book_id, "Chapter scan pp." .. batch_start .. "-" .. batch_end .. ": API error (" .. err_str .. ")")
         elseif characters and #characters > 0 then
+            self_ref:_prepareNotes(characters, batch_end, combined_text)
             local ex_chars     = self_ref.db:load(book_id)
             UtilsCharacter.canonicalizeAliasHits(ex_chars, characters)
             local ic           = UtilsCharacter.findIncomingConflicts(
@@ -1403,7 +1476,7 @@ function Extraction:doChapterScan(book_id, start_page, end_page)
             local conflict_set = {}
             for _, c in ipairs(ic) do
                 conflict_set[(c.new_char.name or ""):lower()] = true
-                self_ref.db:enrichCharacter(book_id, c.existing_char.name, c.new_char, batch_end)
+                self_ref.db:enrichCharacter(book_id, c.existing_char.name, c.new_char, batch_end, characters)
                 enriched_names[c.existing_char.name] = true
                 logger.info("KoCharacters: batch auto-enriched '" .. c.existing_char.name .. "'")
             end
@@ -1427,10 +1500,12 @@ function Extraction:doChapterScan(book_id, start_page, end_page)
                     combined_text, codex_entries, self_ref._get_codex_update_prompt())
             end)
             if cok and not cerr then self_ref._record_usage(cusage) end
-            if cok and not cerr and updated and #updated > 0 then
-                self_ref.db_codex:merge(book_id, updated, batch_end)
-                self_ref._append_log(book_id, "Chapter scan codex pp." .. batch_start
-                    .. "-" .. batch_end .. ": " .. #updated .. " updated")
+            if cok and not cerr then
+                local names = self_ref:_applyCodexUpdates(book_id, codex_entries, updated, batch_end)
+                if #names > 0 then
+                    self_ref._append_log(book_id, "Chapter scan codex pp." .. batch_start
+                        .. "-" .. batch_end .. ": " .. #names .. " updated")
+                end
             elseif cerr then
                 logger.warn("KoCharacters: chapter scan codex batch " .. batch_num
                     .. ": " .. tostring(cerr))

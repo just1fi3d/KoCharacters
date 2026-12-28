@@ -99,45 +99,46 @@ function CodexDB:save(book_md5, entries)
     return true
 end
 
--- Upsert entries from an enrichment result.
--- Synthesis fields (description, significance) are taken from the incoming entry — Gemini
--- already rewrote them as a fresh unified summary incorporating the existing values.
--- Preserve-and-extend fields (aliases, known_connections) are unioned in Lua because
--- Gemini may not see the full existing list.
--- first_seen_page and first_appearance_quote are set once and never overwritten.
--- Returns: merged list, count of newly added
-function CodexDB:merge(book_md5, new_entries, page_num)
-    local existing = self:load(book_md5)
+-- Fields a response may rewrite. name, type, id, user_notes, first_seen_page,
+-- first_appearance_quote and unlocked are set once and never taken from a response.
+local SYNTHESIS_FIELDS = { description = "string", significance = "string" }
 
-    local name_to_idx = {}
-    for i, e in ipairs(existing) do
-        if e.name then name_to_idx[e.name:lower()] = i end
-        for _, alias in ipairs(e.aliases or {}) do
-            if alias ~= "" then name_to_idx[alias:lower()] = i end
-        end
+local function overlayEntry(record, incoming, page_num, taken)
+    UtilsShared.overlayFields(record, incoming, SYNTHESIS_FIELDS)
+    record.aliases           = UtilsShared.addAliases(record.aliases, incoming.aliases, taken)
+    record.known_connections = UtilsShared.mergeConnections(record.known_connections, incoming.known_connections)
+    if not record.first_appearance_quote or record.first_appearance_quote == "" then
+        record.first_appearance_quote = incoming.first_appearance_quote
     end
+    if page_num then record.last_seen_page = page_num end
+    record.seen_pages = UtilsShared.addSeenPage(record.seen_pages, page_num)
+end
+
+-- taken(lower_alias) predicate: true when a character already goes by that name.
+local function takenByCharacter(characters)
+    local names = UtilsShared.indexByName(characters or {})
+    return function(low) return names[low] ~= nil end
+end
+
+-- Upsert entries the reader chose to track ("Track in codex", "Move to codex").
+-- Page enrichment must use applyEnrichment instead, which never creates entries.
+-- characters: optional character records; their names and aliases are rejected as aliases.
+-- Returns: merged list, count of newly added
+function CodexDB:merge(book_md5, new_entries, page_num, characters)
+    local taken       = takenByCharacter(characters)
+    local existing    = self:load(book_md5)
+    local name_to_idx = UtilsShared.indexByName(existing)
 
     local added = 0
     local changed = false
     for _, e in ipairs(new_entries) do
-        if e.name then
+        if type(e.name) == "string" and e.name ~= "" then
             local idx = name_to_idx[e.name:lower()]
             if idx then
-                local ex = existing[idx]
-                e.id                   = ex.id or generateId()
-                e.user_notes           = ex.user_notes
-                e.first_seen_page      = ex.first_seen_page
-                e.first_appearance_quote = (ex.first_appearance_quote and ex.first_appearance_quote ~= "")
-                                           and ex.first_appearance_quote
-                                           or e.first_appearance_quote
-                e.aliases              = UtilsShared.unionArrays(ex.aliases, e.aliases)
-                e.known_connections    = UtilsShared.mergeConnections(ex.known_connections, e.known_connections)
-                if page_num then e.last_seen_page = page_num end
-                e.seen_pages           = UtilsShared.addSeenPage(ex.seen_pages, page_num)
-                existing[idx] = e
-                changed = true
+                overlayEntry(existing[idx], e, page_num, taken)
             else
-                e.id = generateId()
+                e.id      = generateId()
+                e.aliases = UtilsShared.addAliases(nil, e.aliases, taken)
                 if page_num then
                     e.last_seen_page  = page_num
                     e.first_seen_page = e.first_seen_page or page_num
@@ -146,13 +147,56 @@ function CodexDB:merge(book_md5, new_entries, page_num)
                 table.insert(existing, e)
                 name_to_idx[e.name:lower()] = #existing
                 added = added + 1
-                changed = true
             end
+            changed = true
         end
     end
 
     if changed then self:save(book_md5, existing) end
     return existing, added
+end
+
+-- Comparable form of what the reader sees of an entry, to tell real updates from echoes.
+local function contentOf(e)
+    return json.encode({ e.type or "", e.description or "", e.significance or "",
+        e.aliases or {}, e.known_connections or {} })
+end
+
+-- Apply a page-enrichment response to the entries that were sent with the request.
+-- Anything else in the response is ignored: Gemini sometimes promotes a name from
+-- known_connections to an entry of its own.
+-- Every requested entry is recorded as seen on the page, whether or not the page had
+-- anything new to say about it.
+-- characters: character records; their names and aliases are rejected as codex aliases.
+-- Returns: array of the names of entries that were updated
+function CodexDB:applyEnrichment(book_md5, requested, updated, page_num, characters)
+    local existing    = self:load(book_md5)
+    local name_to_idx = UtilsShared.indexByName(existing)
+    local taken       = takenByCharacter(characters)
+
+    local requested_idx = {}
+    for _, e in ipairs(requested) do
+        local idx = name_to_idx[(e.name or ""):lower()]
+        if idx then
+            requested_idx[idx] = true
+            local record = existing[idx]
+            if page_num then record.last_seen_page = page_num end
+            record.seen_pages = UtilsShared.addSeenPage(record.seen_pages, page_num)
+        end
+    end
+
+    local names = {}
+    for _, e in ipairs(updated or {}) do
+        local idx = type(e.name) == "string" and name_to_idx[e.name:lower()]
+        if idx and requested_idx[idx] then
+            local before = contentOf(existing[idx])
+            overlayEntry(existing[idx], e, page_num, taken)
+            if contentOf(existing[idx]) ~= before then table.insert(names, existing[idx].name) end
+        end
+    end
+
+    if next(requested_idx) then self:save(book_md5, existing) end
+    return names
 end
 
 -- Update a single entry in place, looked up by original name

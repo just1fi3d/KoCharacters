@@ -6,6 +6,27 @@ local logger = require("logger")
 
 local EpubReader = {}
 
+local MIN_SLICE  = 2500
+local MAX_SLICE  = 8000
+local LEAD_CHARS = 500   -- context before the estimated page start
+local TAIL_CHARS = 300   -- slack after the estimated page end
+
+-- Work out which part of a chapter's text covers the current page, by mapping the
+-- page's position range within the chapter onto the text length. The mapping is
+-- approximate, hence the slack at both ends; the last page of a chapter always runs
+-- to the end of the text.
+-- Returns: start index, end index, ratio of the page start through the chapter
+function EpubReader.sliceBounds(text_len, pos_start, pos_end, frag_start, frag_end)
+    local span = math.max((frag_end > 0 and frag_end or pos_start + 50000) - frag_start, 1)
+    local function ratioAt(pos)
+        return math.min(math.max(pos - frag_start, 0) / span, 1.0)
+    end
+    local ratio = ratioAt(pos_start)
+    local s     = math.max(1, math.floor(ratio * text_len) - LEAD_CHARS)
+    local e     = math.max(s + MIN_SLICE, math.floor(ratioAt(pos_end) * text_len) + TAIL_CHARS)
+    return s, math.min(text_len, e, s + MAX_SLICE), ratio
+end
+
 -- Returns plain text for the given page, or (nil, err_string) on failure.
 -- doc  — the KOReader document object (self.ui.document)
 -- page — integer page number
@@ -67,7 +88,7 @@ function EpubReader.getPageText(doc, page)
             local best_idx  = 0
             for i, entry in ipairs(toc) do
                 local ep = tonumber(entry.page) or 0
-                if ep <= page and ep > best_page then
+                if ep <= page and ep >= best_page then   -- last of several on one page
                     best_page = ep
                     best_idx  = i
                     if entry.xpointer then
@@ -86,9 +107,12 @@ function EpubReader.getPageText(doc, page)
                 if ok_xp and p then frag_end_pos = p end
             end
         end
+        if frag_end_pos <= frag_start_pos then   -- last chapter: ends with the book
+            frag_end_pos = doc.info and doc.info.doc_height or 0
+        end
         logger.info("KoCharacters: frag_start=" .. frag_start_pos .. " frag_end=" .. frag_end_pos)
 
-        -- Strips HTML tags and slices to ~2500 chars centred on the current page position.
+        -- Strips HTML tags and slices to the part of the chapter covering the current page.
         local function stripAndSlice(raw)
             local text = raw
             text = text:gsub("<[^>]+>", " ")
@@ -102,19 +126,13 @@ function EpubReader.getPageText(doc, page)
             text = text:gsub("^%s+",    "")
             text = text:gsub("%s+$",    "")
             if #text < 50 then text = raw:sub(1, 4000) end
-            local MAX = 2500
-            if #text <= MAX then return text end
-            local frag_span   = math.max(
-                (frag_end_pos > 0 and frag_end_pos or pos_start + 50000) - frag_start_pos, 1)
-            local page_offset = math.max(pos_start - frag_start_pos, 0)
-            local ratio       = math.min(page_offset / frag_span, 1.0)
-            local centre      = math.floor(ratio * #text)
-            local s           = math.max(1, centre - 500)
-            local e           = math.min(#text, s + MAX)
+            if #text <= MIN_SLICE then return text end
+            local s, e, ratio = EpubReader.sliceBounds(
+                #text, pos_start, pos_end, frag_start_pos, frag_end_pos)
             logger.info("KoCharacters: ratio=" .. string.format("%.2f", ratio)
                 .. " slice=" .. s .. "-" .. e .. "/" .. #text)
             local slice = text:sub(s, e)
-            if #slice < 200 then return text:sub(1, math.min(#text, MAX)) end
+            if #slice < 200 then return text:sub(1, math.min(#text, MIN_SLICE)) end
             return slice
         end
 

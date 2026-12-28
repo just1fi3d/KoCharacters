@@ -143,11 +143,11 @@ function KoCharacters:init()
     -- Clean up any stale async temp files left by a previous crash/restart.
     local DataStorage = require("datastorage")
     local tmp_dir = DataStorage:getDataDir() .. "/kocharacters"
-    local f = io.popen('ls "' .. tmp_dir .. '"/ 2>/dev/null')
+    local f = io.popen('ls -A "' .. tmp_dir .. '"/ 2>/dev/null')
     if f then
         for name in f:lines() do
-            if name:find("%.async_req_", 1, true) or name:find("%.async_resp_", 1, true)
-               or name == ".codex_create_req.json" or name == ".codex_create_resp.json" then
+            if name:match("^%.async_re[qs]") or name:match("^%.codex_re[qs]")
+               or name:match("^%.codex_create_re[qs]") then
                 os.remove(tmp_dir .. "/" .. name)
                 logger.info("KoCharacters: cleaned stale async file: " .. name)
             end
@@ -175,6 +175,11 @@ function KoCharacters:init()
         end,
         check_warn_duplicates = function(book_id, on_continue)
             UICharacter.checkAndWarnDuplicates(self_ref, book_id, on_continue)
+        end,
+        get_characters_cleanup_prompt = function() return self_ref:getCharactersCleanupPrompt() end,
+        get_unnamed_match_prompt = function() return self_ref:getUnnamedMatchPrompt() end,
+        on_unnamed_matches = function(book_id, groups, on_done)
+            UICharacter.promptUnnamedMatches(self_ref, book_id, groups, on_done)
         end,
         on_data_changed = function()
             if self_ref.underline then self_ref.underline:onDataChanged() end
@@ -800,7 +805,7 @@ function KoCharacters:onTrackInCodex(word)
 
         if usage then self_ref:recordUsage(usage) end
         entry.name = entry.name or word
-        local _, added = self_ref.db_codex:merge(book_id, { entry }, page)
+        local _, added = self_ref.db_codex:merge(book_id, { entry }, page, self_ref.db:load(book_id))
         if added > 0 then self_ref.underline:onDataChanged() end
         local verb = added > 0 and "added to codex." or "updated in codex."
         self_ref:showMsg("\u{25C8} \"" .. word .. "\" " .. verb, 3)
@@ -845,14 +850,14 @@ function KoCharacters:onEnrichCodexFromPage()
 
     if usage then self:recordUsage(usage) end
 
-    if not updated or #updated == 0 then
-        self:showMsg("Codex: no entries updated (none appeared in this passage).")
+    local names = self.extraction:_applyCodexUpdates(book_id, entries, updated, page)
+    if #names == 0 then
+        self:showMsg("Codex: nothing new on this page.")
         return
     end
 
-    self.db_codex:merge(book_id, updated, page)
-    self:showMsg("\u{25C8} " .. #updated .. " codex entr" .. (#updated == 1 and "y" or "ies") .. " updated.", 3)
-    self:appendActivityLog(book_id, "Codex enrich p." .. tostring(page or "?") .. ": " .. #updated .. " updated")
+    self:showMsg("\u{25C8} " .. #names .. " codex entr" .. (#names == 1 and "y" or "ies") .. " updated.", 3)
+    self:appendActivityLog(book_id, "Codex enrich p." .. tostring(page or "?") .. ": " .. #names .. " updated")
 end
 
 return KoCharacters
