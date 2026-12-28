@@ -1329,4 +1329,57 @@ function GeminiClient:fetchModelInfo()
     return parsed, nil
 end
 
+-- Image models for portraits and codex pictures; the first is the default.
+GeminiClient.IMAGE_MODELS = {
+    { id = "gemini-nano-banana-3",         name = "Gemini Nano Banana 3" },
+    { id = "gemini-3.1-flash-lite-image",  name = "Gemini 3.1 Flash Lite Image" },
+}
+
+-- The saved model if it is still offered, else the default (Google retired the Imagen models).
+function GeminiClient.imageModel(saved)
+    for _, m in ipairs(GeminiClient.IMAGE_MODELS) do if m.id == saved then return m end end
+    return GeminiClient.IMAGE_MODELS[1]
+end
+
+-- One square picture. Returns { url, headers, body }.
+function GeminiClient.buildImageRequest(prompt, model_id, api_key)
+    return {
+        url     = "https://generativelanguage.googleapis.com/v1beta/interactions",
+        headers = {
+            ["Content-Type"]   = "application/json",
+            ["x-goog-api-key"] = api_key,
+            ["Api-Revision"]   = "2026-05-20",
+        },
+        body    = json.encode({
+            model           = model_id,
+            input           = { { type = "text", text = prompt } },
+            response_format = { type = "image", mime_type = "image/png", aspect_ratio = "1:1", image_size = "1K" },
+            store           = false,
+        }),
+    }
+end
+
+-- Returns the base64 picture, or nil and a message for the reader.
+function GeminiClient.parseImageResponse(raw)
+    local ok, parsed = pcall(json.decode, raw or "")
+    if not ok or type(parsed) ~= "table" then
+        return nil, "unreadable response: " .. tostring(raw or ""):sub(1, 200)
+    end
+    if parsed.error then
+        return nil, type(parsed.error) == "table" and parsed.error.message or tostring(parsed.error)
+    end
+    local said = {}
+    for _, step in ipairs(type(parsed.steps) == "table" and parsed.steps or {}) do
+        if step.type == "model_output" then
+            for _, part in ipairs(type(step.content) == "table" and step.content or {}) do
+                if part.type == "image" and type(part.data) == "string" and part.data ~= "" then return part.data end
+                if part.type == "text" and type(part.text) == "string" then table.insert(said, part.text) end
+            end
+        end
+    end
+    -- a refusal comes back as words, or as nothing but a status
+    local reason = #said > 0 and table.concat(said, " "):sub(1, 300) or "status " .. tostring(parsed.status)
+    return nil, "no picture was made (" .. reason .. ")"
+end
+
 return GeminiClient

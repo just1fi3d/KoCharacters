@@ -62,7 +62,7 @@ local API_KEYS = {
     },
     imagen = {
         setting = "kocharacters_imagen_api_key", title = "Gemini Image Generation Key", hint = "AIza...",
-        help = "Used for portrait generation (Imagen).\nGet a key at aistudio.google.com",
+        help = "Used for portraits and codex pictures.\nNeeds billing turned on.\nGet a key at aistudio.google.com",
     },
 }
 
@@ -175,25 +175,21 @@ function UISettings.open(plugin)
                 {
                     text     = "Gemini Image Generation key",
                     callback = function() UISettings.editApiKey(plugin, "imagen") end,
-                    help     = "A separate API key used to generate character portrait images with Google Imagen. Can be the same key as the extraction key, or a different one. Requires Imagen API access on your Google Cloud project.",
+                    help     = "A separate API key used to generate portraits and codex pictures. Can be the same key as the Gemini key, or a different one. Google charges for each picture, so the key needs billing turned on.",
                 },
                 {
                     text_func = function()
-                        local m = G_reader_settings:readSetting("kocharacters_imagen_model") or "imagen-4.0-fast-generate-001"
-                        return "Imagen model: " .. m
+                        return "Image model: "
+                            .. GeminiClient.imageModel(G_reader_settings:readSetting("kocharacters_imagen_model")).name
                     end,
-                    help     = "The Imagen model used to generate character portraits.\n\n• imagen-4.0-fast: quickest, lowest cost\n• imagen-4.0: balanced quality and speed\n• imagen-4.0-ultra: highest quality, slower and more expensive",
+                    help     = "The model used for portraits and codex pictures. Google charges for each picture; see ai.google.dev/pricing for current prices.",
                     callback = function()
                         local model_menu
                         local items = {}
-                        for _, m in ipairs({
-                            "imagen-4.0-fast-generate-001",
-                            "imagen-4.0-generate-001",
-                            "imagen-4.0-ultra-generate-001",
-                        }) do
-                            local model = m
+                        for _, m in ipairs(GeminiClient.IMAGE_MODELS) do
+                            local model = m.id
                             table.insert(items, {
-                                text     = model,
+                                text     = m.name,
                                 callback = function()
                                     G_reader_settings:saveSetting("kocharacters_imagen_model", model)
                                     UIManager:close(model_menu)
@@ -203,7 +199,7 @@ function UISettings.open(plugin)
                             })
                         end
                         model_menu = Menu:new{
-                            title       = "Select Imagen Model",
+                            title       = "Select Image Model",
                             item_table  = items,
                             width       = Screen:getWidth(),
                             show_parent = plugin.ui,
@@ -251,14 +247,14 @@ function UISettings.open(plugin)
                     callback = function() UISettings.editPrompt(plugin,
                         "Portrait Prompt", "kocharacters_portrait_prompt",
                         Portrait.DEFAULT_PORTRAIT_PROMPT) end,
-                    help     = "The prompt template used when generating a character portrait with Imagen. Controls the visual style, composition, and mood. The character's name and description are appended automatically.",
+                    help     = "The prompt template used when generating a character portrait. Controls the visual style, composition, and mood. The character's name and description are appended automatically.",
                 },
                 {
                     text     = "Edit codex image prompt",
                     callback = function() UISettings.editPrompt(plugin,
                         "Codex Image Prompt", "kocharacters_codex_portrait_prompt",
                         Portrait.DEFAULT_CODEX_PORTRAIT_PROMPT) end,
-                    help     = "The prompt template used when generating an image for a codex entry (place, faction, object, etc.) with Imagen. Controls visual style and composition.",
+                    help     = "The prompt template used when generating an image for a codex entry (place, faction, object, etc.). Controls visual style and composition.",
                 },
                 {
                     text     = "Edit merge detection prompt",
@@ -329,7 +325,7 @@ function UISettings.open(plugin)
             {
                 text     = "AI Settings",
                 callback = function() openAISettings() end,
-                help     = "Opens AI configuration: set your Gemini, Anthropic and Imagen API keys, choose the model, and customise the AI prompts used for extraction, cleanup, reanalysis, and portrait generation.",
+                help     = "Opens AI configuration: set your Gemini, Anthropic and image API keys, choose the model, and customise the AI prompts used for extraction, cleanup, reanalysis, and portrait generation.",
             },
             {
                 text     = "Underline tracked names...",
@@ -604,7 +600,7 @@ function UISettings.open(plugin)
                         title = "About KoCharacters",
                         text  = "KoCharacters v" .. (meta.version or "?") .. "\n\n"
                              .. "Automatically extract, track, and enrich character profiles from your books using Google Gemini or Claude. "
-                             .. "Generate portraits with Google Imagen. Runs on KOReader on Kindle and other supported devices.\n\n"
+                             .. "Generate portraits with a Gemini image model. Runs on KOReader on Kindle and other supported devices.\n\n"
                              .. "\xC2\xA9 2026\nNefelodamon\n\n"
                              .. "https://github.com/nefelodamon/KoCharacters",
                         width  = math.floor(Screen:getWidth() * 0.9),

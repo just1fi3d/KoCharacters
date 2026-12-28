@@ -1,12 +1,12 @@
 -- portrait.lua
--- Portrait generation via Google Imagen.
+-- Portrait generation via a Gemini image model.
 -- Pure helpers (path, has) take only data args.
 -- Action functions (generate, onGenerate, batchGenerate) take plugin as first arg.
 
 local UIManager   = require("ui/uimanager")
 local InfoMessage = require("ui/widget/infomessage")
 local Screen      = require("device").screen
-local logger      = require("logger")
+local GeminiClient = require("gemini_client")
 
 local Portrait = {}
 
@@ -44,11 +44,52 @@ function Portrait.has(book_id, char)
     return false
 end
 
--- Core generation: calls Imagen, decodes the response, saves the file.
+-- Ask the image model for one picture and save it at out_path.
+-- `label` starts the activity log line. Returns nil on success, or an error string.
+local function saveImage(plugin, book_id, label, name, prompt, dir, out_path)
+    local function fail(msg)
+        plugin:appendActivityLog(book_id, label .. " failed for " .. name .. ": " .. msg)
+        return msg
+    end
+    local function write(path, text)
+        local f = io.open(path, "wb")
+        if not f then return false end
+        f:write(text); f:close()
+        return true
+    end
+
+    local req  = GeminiClient.buildImageRequest(prompt, plugin:getImageModel(), plugin:getImagenApiKey())
+    local req_file, resp_file, b64_file = dir .. "/.image_req.json", dir .. "/.image_resp.json", dir .. "/.tmp_b64"
+    if not write(req_file, req.body) then return fail("could not write the request file") end
+    local headers = ""
+    for key, value in pairs(req.headers) do headers = headers .. ' -H "' .. key .. ": " .. value .. '"' end
+    os.remove(resp_file)
+    os.execute(string.format('curl -s --max-time 180 -X POST%s -d @"%s" "%s" -o "%s"',
+        headers, req_file, req.url, resp_file))
+    os.remove(req_file)
+
+    local f = io.open(resp_file, "rb")
+    if not f then return fail("no response from the image model") end
+    local raw = f:read("*a"); f:close()
+    os.remove(resp_file)
+
+    local b64, err = GeminiClient.parseImageResponse(raw)
+    if not b64 then return fail(err) end
+    if not write(b64_file, b64) then return fail("could not write the image") end
+    -- decoded beside the old picture first, so a failure never destroys it
+    local new_file = out_path .. ".new"
+    local ret = os.execute('base64 -d "' .. b64_file .. '" > "' .. new_file .. '"')
+    os.remove(b64_file)
+    if (ret ~= 0 and ret ~= true) or not os.rename(new_file, out_path) then
+        os.remove(new_file)
+        return fail("could not decode the image")
+    end
+end
+
+-- Core generation: asks for the picture, saves it and links it to the character.
 -- Returns nil on success, or an error string on failure.
 function Portrait.generate(plugin, book_id, char)
     local DataStorage = require("datastorage")
-    local json        = require("dkjson")
     local util        = require("util")
     local portraits_dir = DataStorage:getDataDir() .. "/kocharacters/" .. book_id .. "/portraits"
     util.makePath(portraits_dir)
@@ -73,69 +114,8 @@ function Portrait.generate(plugin, book_id, char)
         "relationships", rels), "context", quote),
         "book_context", book_context)
 
-    local api_key   = plugin:getImagenApiKey()
-    local out_path  = Portrait.path(book_id, char)
-    local req_file  = portraits_dir .. "/.imagen_req.json"
-    local resp_file = portraits_dir .. "/.imagen_resp.json"
-
-    local fq = io.open(req_file, "w")
-    if not fq then return "Could not write request file." end
-    fq:write(json.encode({
-        instances  = {{ prompt = prompt }},
-        parameters = { sampleCount = 1, aspectRatio = "1:1" },
-    }))
-    fq:close()
-
-    local imagen_model = G_reader_settings:readSetting("kocharacters_imagen_model")
-                         or "imagen-4.0-fast-generate-001"
-    local url = "https://generativelanguage.googleapis.com/v1beta/models/"
-                .. imagen_model .. ":predict?key=" .. api_key
-    os.execute(string.format(
-        'curl -s --max-time 120 -X POST -H "Content-Type: application/json" -d @"%s" "%s" -o "%s"',
-        req_file, url, resp_file
-    ))
-    os.remove(req_file)
-
-    local f = io.open(resp_file, "r")
-    if not f then
-        plugin:appendActivityLog(book_id, "Portrait failed for " .. name .. ": no response from Imagen API")
-        return "No response from Imagen API."
-    end
-    local raw = f:read("*a")
-    f:close()
-    os.remove(resp_file)
-
-    local parsed = json.decode(raw)
-    if not parsed then
-        plugin:appendActivityLog(book_id, "Portrait parse error for " .. name .. ": " .. raw:sub(1, 300))
-        return "Could not parse Imagen response:\n" .. raw:sub(1, 300)
-    end
-    if parsed.error then
-        local msg = parsed.error.message or json.encode(parsed.error)
-        plugin:appendActivityLog(book_id, "Portrait failed for " .. name .. ": " .. msg)
-        return "Imagen error:\n" .. msg
-    end
-
-    local prediction = parsed.predictions and parsed.predictions[1]
-    local b64 = prediction and prediction.bytesBase64Encoded
-    if not b64 or b64 == "" then
-        local reason = prediction and prediction.raiFilteredReason
-        local err_msg = reason
-            and ("Portrait blocked by safety filter: " .. reason)
-            or  ("Imagen returned no image.\n" .. raw:sub(1, 300))
-        plugin:appendActivityLog(book_id, "Portrait failed for " .. name .. ": " .. err_msg)
-        return err_msg
-    end
-
-    local tmp_b64 = portraits_dir .. "/.tmp_b64"
-    local fb = io.open(tmp_b64, "w")
-    if not fb then return "Could not write temp file." end
-    fb:write(b64)
-    fb:close()
-
-    local ret = os.execute('base64 -d "' .. tmp_b64 .. '" > "' .. out_path .. '"')
-    os.remove(tmp_b64)
-    if ret ~= 0 then return "Failed to decode portrait image." end
+    local err = saveImage(plugin, book_id, "Portrait", name, prompt, portraits_dir, Portrait.path(book_id, char))
+    if err then return err end
 
     local portrait_filename = (char.id and char.id ~= "") and (char.id .. ".png")
                               or (portraitSafeName(char.name) .. ".png")
@@ -272,11 +252,10 @@ function Portrait.codexHas(book_id, entry)
     return false
 end
 
--- Core generation for a codex entry: calls Imagen, decodes, saves.
+-- Core generation for a codex entry: asks for the picture and saves it.
 -- Returns nil on success, or an error string on failure.
 function Portrait.generateCodex(plugin, book_id, entry)
     local DataStorage = require("datastorage")
-    local json        = require("dkjson")
     local util        = require("util")
     local portraits_dir = DataStorage:getDataDir() .. "/kocharacters/" .. book_id .. "/codex_portraits"
     util.makePath(portraits_dir)
@@ -300,69 +279,9 @@ function Portrait.generateCodex(plugin, book_id, entry)
         "name", name), "type", etype), "description", desc),
         "significance", sig), "book_context", book_context)
 
-    local api_key   = plugin:getImagenApiKey()
-    local out_path  = Portrait.codexPath(book_id, entry)
-    local req_file  = portraits_dir .. "/.imagen_req.json"
-    local resp_file = portraits_dir .. "/.imagen_resp.json"
-
-    local fq = io.open(req_file, "w")
-    if not fq then return "Could not write request file." end
-    fq:write(json.encode({
-        instances  = {{ prompt = prompt }},
-        parameters = { sampleCount = 1, aspectRatio = "1:1" },
-    }))
-    fq:close()
-
-    local imagen_model = G_reader_settings:readSetting("kocharacters_imagen_model")
-                         or "imagen-4.0-fast-generate-001"
-    local url = "https://generativelanguage.googleapis.com/v1beta/models/"
-                .. imagen_model .. ":predict?key=" .. api_key
-    os.execute(string.format(
-        'curl -s --max-time 120 -X POST -H "Content-Type: application/json" -d @"%s" "%s" -o "%s"',
-        req_file, url, resp_file
-    ))
-    os.remove(req_file)
-
-    local f = io.open(resp_file, "r")
-    if not f then
-        plugin:appendActivityLog(book_id, "Codex portrait failed for " .. name .. ": no response from Imagen API")
-        return "No response from Imagen API."
-    end
-    local raw = f:read("*a")
-    f:close()
-    os.remove(resp_file)
-
-    local parsed = json.decode(raw)
-    if not parsed then
-        plugin:appendActivityLog(book_id, "Codex portrait parse error for " .. name .. ": " .. raw:sub(1, 300))
-        return "Could not parse Imagen response:\n" .. raw:sub(1, 300)
-    end
-    if parsed.error then
-        local msg = parsed.error.message or json.encode(parsed.error)
-        plugin:appendActivityLog(book_id, "Codex portrait failed for " .. name .. ": " .. msg)
-        return "Imagen error:\n" .. msg
-    end
-
-    local prediction = parsed.predictions and parsed.predictions[1]
-    local b64 = prediction and prediction.bytesBase64Encoded
-    if not b64 or b64 == "" then
-        local reason = prediction and prediction.raiFilteredReason
-        local err_msg = reason
-            and ("Portrait blocked by safety filter: " .. reason)
-            or  ("Imagen returned no image.\n" .. raw:sub(1, 300))
-        plugin:appendActivityLog(book_id, "Codex portrait failed for " .. name .. ": " .. err_msg)
-        return err_msg
-    end
-
-    local tmp_b64 = portraits_dir .. "/.tmp_b64"
-    local fb = io.open(tmp_b64, "w")
-    if not fb then return "Could not write temp file." end
-    fb:write(b64)
-    fb:close()
-
-    local ret = os.execute('base64 -d "' .. tmp_b64 .. '" > "' .. out_path .. '"')
-    os.remove(tmp_b64)
-    if ret ~= 0 then return "Failed to decode portrait image." end
+    local err = saveImage(plugin, book_id, "Codex portrait", name, prompt, portraits_dir,
+                          Portrait.codexPath(book_id, entry))
+    if err then return err end
 
     plugin:recordUsage({ images = 1 })
     plugin:appendActivityLog(book_id, "Codex portrait generated for " .. name)

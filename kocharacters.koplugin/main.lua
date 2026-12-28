@@ -455,7 +455,12 @@ function KoCharacters:getApiKey()
     return G_reader_settings:readSetting(provider.key_setting) or ""
 end
 
--- Key for Imagen image generation
+-- Image model for portraits (a saved model that no longer exists falls back to the default)
+function KoCharacters:getImageModel()
+    return GeminiClient.imageModel(G_reader_settings:readSetting("kocharacters_imagen_model")).id
+end
+
+-- Key for image generation
 function KoCharacters:getImagenApiKey()
     return G_reader_settings:readSetting("kocharacters_imagen_api_key") or ""
 end

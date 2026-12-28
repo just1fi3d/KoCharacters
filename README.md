@@ -1,6 +1,6 @@
 # KoCharacters — KOReader Plugin
 
-Automatically extract, track, and enrich character profiles from your books using the **Google Gemini AI API** (free tier) or **Claude Haiku** (paid). Generate AI portraits using **Google Imagen**. Runs on KOReader on Kindle and other supported devices.
+Automatically extract, track, and enrich character profiles from your books using the **Google Gemini AI API** (free tier) or **Claude Haiku** (paid). Generate AI portraits using a **Gemini image model**. Runs on KOReader on Kindle and other supported devices.
 
 ---
 
@@ -22,9 +22,9 @@ Automatically extract, track, and enrich character profiles from your books usin
 
 One model is used at a time for everything: characters and codex. Where this page says "Gemini", it means whichever model you chose.
 
-### Imagen (portrait generation — paid)
+### Portraits (paid)
 
-Portrait generation uses the Google Imagen API, which requires a Google Cloud project with billing enabled. The same key format (`AIza…`) is used but must be created in Google AI Studio with Imagen access enabled. Imagen charges per image generated.
+Portraits and codex pictures use a Gemini image model, which needs a Google key (`AIza…`) with billing turned on; there is no free tier. Google charges for each picture (about $0.03 at the size used here, December 2026; see [current prices](https://ai.google.dev/gemini-api/docs/pricing)). The older Imagen models were shut down by Google in August 2026.
 
 ---
 
@@ -51,7 +51,7 @@ All actions live under the reader menu → **KoCharacters**:
 | **Re-analyze character** | Pick a character and re-run Gemini against the current page to enrich their profile |
 | **View relationship map** | Gemini reads all saved profiles and produces a text relationship map |
 | **Cleanup all characters** | Batch-deduplicates redundant text in all character profiles via Gemini, then detects and offers to merge characters that are almost certainly the same person |
-| **Generate portraits** | Select one or more characters to generate AI portraits via Imagen |
+| **Generate portraits** | Select one or more characters to generate AI portraits |
 | **Export...** | Export character list (HTML), Export as ZIP (HTML + portraits), or Upload to server |
 | **Settings...** | Configure keys, auto-extract, indicators, spoiler protection, and prompts |
 
@@ -127,11 +127,11 @@ After the text cleanup pass, the plugin runs a second Gemini call across all cha
 
 ### Portrait generation
 
-Portraits are generated via the **Google Imagen API** and saved as PNG files inside the book's data folder. The portrait prompt is built automatically from the character's appearance, personality, occupation, and the book context, and is styled to match the era and setting of the book.
+Portraits are generated with a **Gemini image model** and saved as PNG files inside the book's data folder. The portrait prompt is built automatically from the character's appearance, personality, occupation, and the book context, and is styled to match the era and setting of the book.
 
 - **Batch generation** — select any number of characters from a list; characters that already have a portrait are marked with `[img]`
 - **Portrait filename** is stored on the character record so the image link survives name renames
-- **Model selection** — choose between fast, standard, or ultra Imagen models in AI Settings
+- **Model selection** — choose the image model in AI Settings
 - Portraits are embedded in the HTML export with a **lightbox** (click to enlarge)
 
 ### Spoiler protection
@@ -213,13 +213,13 @@ The book ID is derived from the sanitized book title and a byte-sum hash of the 
 | **Gemini key** | Used for all character and codex work when a Gemini model is chosen |
 | **Anthropic key** | Used for all character and codex work when a Claude model is chosen |
 | **AI model** | The one model used for characters and codex |
-| **Gemini Image Generation key** | API key used for portrait generation via Imagen |
-| **Imagen model** | Choose between `imagen-4.0-fast-generate-001`, `imagen-4.0-generate-001`, or `imagen-4.0-ultra-generate-001` |
+| **Gemini Image Generation key** | API key used for portraits and codex pictures |
+| **Image model** | Gemini Nano Banana 3 (default) or Gemini 3.1 Flash Lite Image |
 | **Edit extraction prompt** | Customise the prompt sent to Gemini for character extraction |
 | **Edit cleanup prompt** | Customise the deduplication prompt |
 | **Edit re-analyze prompt** | Customise the re-analysis prompt |
 | **Edit relationship map prompt** | Customise the relationship map prompt |
-| **Edit portrait prompt** | Customise the Imagen portrait generation prompt |
+| **Edit portrait prompt** | Customise the portrait prompt |
 | **Edit merge detection prompt** | Customise the prompt used to detect duplicate characters during cleanup |
 | **View book context** | View the auto-built genre/era/setting summary; option to clear it |
 
@@ -235,7 +235,7 @@ The book ID is derived from the sanitized book title and a byte-sum hash of the 
 | **Auto-accept enrichments** | Silently enrich existing characters when near-duplicates are detected, instead of prompting |
 | **Spoiler protection** | Hide characters first seen beyond your current page |
 | **Character detail view** | **Text** — plain scrollable viewer; **HTML (with portrait)** — richer layout with the AI-generated portrait image embedded |
-| **View API usage** | Daily log of Gemini text calls and Imagen image generations |
+| **View API usage** | Daily log of text calls and generated pictures |
 | **Export settings** | Configure the upload endpoint URL and optional API key for "Upload to server" |
 | **Clear character database** | Delete all saved characters for the current book |
 | **Reset prompts to default** | Restore all prompts to their built-in defaults |
@@ -246,7 +246,7 @@ The book ID is derived from the sanitized book title and a byte-sum hash of the 
 
 - KOReader with `ssl.https` / `ltn12` support (standard on Kindle builds)
 - A free Google Gemini API key from aistudio.google.com, or an Anthropic API key from platform.claude.com (for characters and codex)
-- A Google Imagen API key (optional, for portrait generation)
+- A Google API key with billing turned on (optional, for portraits)
 - `unzip` available on the device (standard on Kindle)
 - `base64` and `curl` available on the device (standard on Kindle, required for portrait generation and server upload)
 - `zip` available on the device (required for ZIP export — standard on Kindle via BusyBox)
