@@ -328,6 +328,23 @@ function UtilsCharacter.dropPassingSituations(background)
     return table.concat(kept, " ")
 end
 
+-- A model sometimes gives one person's text to somebody else in the same response. Text
+-- given to two people is trusted for neither: it is blanked, and blanks never erase saved text.
+-- savedFor(name) returns the saved record; somebody with nothing saved keeps what they got.
+function UtilsCharacter.dropCopiedText(characters, savedFor)
+    for _, field in ipairs({ "personality", "physical_description", "background" }) do
+        local uses = {}
+        for _, c in ipairs(characters) do
+            local text = c[field]
+            if text and text ~= "" then uses[text] = (uses[text] or 0) + 1 end
+        end
+        for _, c in ipairs(characters) do
+            local saved = (uses[c[field]] or 0) > 1 and savedFor(c.name)
+            if saved and (saved[field] or "") ~= "" then c[field] = "" end
+        end
+    end
+end
+
 -- The first `max` sentences of a text.
 function UtilsCharacter.capSentences(text, max)
     local sentences = splitSentences(text)
@@ -369,12 +386,13 @@ end
 -- update leaves it out too: one page often shows just one side of a person.
 -- misses: set of lowercased tags the previous update left out
 -- Returns the new list and the new set (nil when empty).
+local function plainQuotes(text) return (text:gsub("\226\128\153", "'")) end
 function UtilsCharacter.mergeTags(saved, new, misses)
     if type(new) ~= "table" or #new == 0 then return saved, misses end
     local tags, missed = {}, {}
     for _, tag in ipairs(new) do table.insert(tags, tag) end
     local function isCovered(tag)
-        for _, t in ipairs(new) do if UtilsNotes.coverage(tag, t) == 1 then return true end end
+        for _, t in ipairs(new) do if UtilsNotes.coverage(plainQuotes(tag), plainQuotes(t)) == 1 then return true end end
         return false
     end
     for _, tag in ipairs(saved or {}) do

@@ -202,6 +202,9 @@ function CharacterDB:merge(book_md5, new_characters, page_num)
     local added = 0
     local changed = false
     local pending_aliases = {}
+    UtilsCharacter.dropCopiedText(new_characters, function(name)
+        return type(name) == "string" and existing[name_to_idx[name:lower()]]
+    end)
     for _, c in ipairs(new_characters) do
         if type(c.name) == "string" and c.name ~= "" then
             local idx = name_to_idx[c.name:lower()] or placeholderFor(existing, c)
