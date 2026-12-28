@@ -315,6 +315,86 @@ function UtilsCharacter.splitPlaceholders(characters)
     return unnamed, named
 end
 
+-- Words that fit many people, so sharing them does not suggest one person.
+local COMMON_DETAILS = {}
+for w in ([[that this with from have been were their them they about into over under very more most
+    other than then when while what which some like also only just being always often appears seems
+    look looks looking described wears wearing worn hand hands skin face hair eyes voice body head
+    build tall short small large older younger young person woman girl years deep dark pale
+    clothes clothing dressed unnamed unknown]]):gmatch("%S+") do
+    COMMON_DETAILS[w] = true
+end
+
+-- The specific details of a profile as a set of words: looks, personality, occupation,
+-- and the first name of each person they are connected to.
+local function profileDetails(c)
+    local set = {}
+    local function add(text)
+        for w in (text or ""):lower():gmatch("[%a\128-\255]+") do
+            if #w >= 4 and not COMMON_DETAILS[w] then set[(w:gsub("s$", ""))] = true end
+        end
+    end
+    add(c.physical_description); add(c.personality); add(c.occupation)
+    for _, entry in ipairs(c.relationships or {}) do add(entry:match("^%s*(%S+)")) end
+    return set
+end
+
+-- "Unnamed Teens" stands for several people and can never be one named character.
+local function isGroupPlaceholder(name)
+    local head = name:lower():gsub("%s+with%s.*$", ""):gsub("%s+in%s.*$", ""):gsub("%s+of%s.*$", "")
+    return head:find("%sand%s") ~= nil or head:find("[^s]s$") ~= nil or head:find("%f[%a]pair$") ~= nil
+        or head:find("men$") ~= nil or head:find("children$") ~= nil or head:find("people$") ~= nil
+end
+
+local function isConnectedTo(c, name)
+    for _, entry in ipairs(c.relationships or {}) do
+        if entry:lower():find(name:lower(), 1, true) == 1 then return true end
+    end
+    return false
+end
+
+local MIN_SHARED_DETAILS = 2
+
+-- Keep only the proposed placeholder matches worth asking the reader about. A model
+-- given a list of people tends to pair up whoever is left, so a match also needs at
+-- least two details that both profiles have and almost nobody else does.
+-- groups: array of { keep, absorb, reason }; returns the same shape.
+function UtilsCharacter.vetUnnamedMatches(groups, characters, distinct_pairs)
+    local unnamed, named = UtilsCharacter.splitPlaceholders(characters)
+    local placeholders, by_name, details, holders = {}, {}, {}, {}
+    for _, c in ipairs(unnamed) do placeholders[c.name] = c end
+    for _, c in ipairs(named)   do by_name[c.name] = c end
+    for _, c in ipairs(characters) do
+        details[c] = profileDetails(c)
+        for w in pairs(details[c]) do holders[w] = (holders[w] or 0) + 1 end
+    end
+    local function sharesDetails(a, b)
+        local shared = 0
+        for w in pairs(details[a]) do
+            if details[b][w] and holders[w] <= 3 then shared = shared + 1 end
+        end
+        return shared >= MIN_SHARED_DETAILS
+    end
+
+    local vetted = {}
+    for _, g in ipairs(type(groups) == "table" and groups or {}) do
+        local keep = type(g) == "table" and by_name[g.keep]
+        local absorb = {}
+        for _, name in ipairs(keep and type(g.absorb) == "table" and g.absorb or {}) do
+            local c = placeholders[name]
+            if c and not (distinct_pairs or {})[UtilsCharacter.pairKey(name, g.keep)]
+                and not isGroupPlaceholder(name)
+                and not isConnectedTo(c, g.keep) and not isConnectedTo(keep, name)
+                and sharesDetails(c, keep) then
+                table.insert(absorb, name)
+                placeholders[name] = nil   -- one match per placeholder
+            end
+        end
+        if #absorb > 0 then table.insert(vetted, { keep = g.keep, absorb = absorb, reason = g.reason }) end
+    end
+    return vetted
+end
+
 -- Returns true when two already-lowercased names are similar enough to be duplicates.
 -- Both names must be at least 4 characters; exact matches are not considered similar
 -- (they are intentional updates, not conflicts).

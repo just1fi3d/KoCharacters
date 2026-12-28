@@ -1182,27 +1182,8 @@ end
 -- remembered and never proposed again; says nothing when there is nothing to ask.
 -- groups: array of { keep, absorb, reason } from GeminiClient:detectUnnamedMatches
 function UICharacter.promptUnnamedMatches(plugin, book_id, groups, on_done)
-    local unnamed, named = UtilsCharacter.splitPlaceholders(plugin.db:load(book_id))
-    local unnamed_set, name_set = {}, {}
-    for _, c in ipairs(unnamed) do unnamed_set[c.name] = true end
-    for _, c in ipairs(named)   do name_set[c.name]    = true end
-    local distinct_pairs = plugin.db:loadDistinctPairs(book_id)
-
-    local valid_groups = {}
-    for _, g in ipairs(groups or {}) do
-        if type(g) == "table" and name_set[g.keep] and type(g.absorb) == "table" then
-            local absorb = {}
-            for _, a in ipairs(g.absorb) do
-                if unnamed_set[a] and not distinct_pairs[UtilsCharacter.pairKey(a, g.keep)] then
-                    table.insert(absorb, a)
-                    unnamed_set[a] = nil   -- one match per placeholder
-                end
-            end
-            if #absorb > 0 then
-                table.insert(valid_groups, { keep = g.keep, absorb = absorb, reason = g.reason })
-            end
-        end
-    end
+    local valid_groups = UtilsCharacter.vetUnnamedMatches(
+        groups, plugin.db:load(book_id), plugin.db:loadDistinctPairs(book_id))
 
     if #valid_groups == 0 then
         if on_done then on_done() end

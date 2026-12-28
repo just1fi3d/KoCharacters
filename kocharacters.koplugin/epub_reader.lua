@@ -27,6 +27,21 @@ function EpubReader.sliceBounds(text_len, pos_start, pos_end, frag_start, frag_e
     return s, math.min(text_len, e, s + MAX_SLICE), ratio
 end
 
+-- Cut out part of a UTF-8 text without leaving half a character at either end. Strict
+-- JSON readers reject a request that holds a broken character.
+function EpubReader.cutText(text, s, e)
+    local function insideChar(i)
+        local b = text:byte(i)
+        return b ~= nil and b >= 0x80 and b < 0xC0
+    end
+    while s <= e and insideChar(s) do s = s + 1 end
+    while e > s and insideChar(e + 1) do e = e - 1 end
+    -- e now sits before a character start, unless it is the lead byte itself
+    local b = text:byte(e)
+    if b and b >= 0xC0 and insideChar(e + 1) then e = e - 1 end
+    return text:sub(s, e)
+end
+
 -- Returns plain text for the given page, or (nil, err_string) on failure.
 -- doc  — the KOReader document object (self.ui.document)
 -- page — integer page number
@@ -125,14 +140,14 @@ function EpubReader.getPageText(doc, page)
             text = text:gsub("%s+",     " ")
             text = text:gsub("^%s+",    "")
             text = text:gsub("%s+$",    "")
-            if #text < 50 then text = raw:sub(1, 4000) end
+            if #text < 50 then text = EpubReader.cutText(raw, 1, 4000) end
             if #text <= MIN_SLICE then return text end
             local s, e, ratio = EpubReader.sliceBounds(
                 #text, pos_start, pos_end, frag_start_pos, frag_end_pos)
             logger.info("KoCharacters: ratio=" .. string.format("%.2f", ratio)
                 .. " slice=" .. s .. "-" .. e .. "/" .. #text)
-            local slice = text:sub(s, e)
-            if #slice < 200 then return text:sub(1, math.min(#text, MIN_SLICE)) end
+            local slice = EpubReader.cutText(text, s, e)
+            if #slice < 200 then return EpubReader.cutText(text, 1, math.min(#text, MIN_SLICE)) end
             return slice
         end
 

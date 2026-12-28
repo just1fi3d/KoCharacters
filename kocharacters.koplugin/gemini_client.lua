@@ -908,6 +908,9 @@ Your task: determine whether any unnamed character is almost certainly the same 
 Rules:
 - Only suggest a match when you are HIGHLY CONFIDENT. Physical description must be consistent — do not match on personality alone.
 - Never match two unnamed characters together.
+- A match needs at least two specific details that both profiles give: a distinctive look, a possession, a way of speaking, or the same companion. The same job, rank, group, or mood is not enough, and neither is being the only one left.
+- If the named character's profile says nothing about looks or companions, do not match it. Use only what the profiles say, never what you may know about the book.
+- An "Unnamed" entry for a group ("Unnamed Guards") is never one person.
 - If an unnamed profile mixes details of two different people (contradictory looks, ages, or companions), do not match it.
 - A character can only appear in one match.
 - If no high-confidence matches exist, return an empty array.
