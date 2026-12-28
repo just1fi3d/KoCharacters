@@ -86,7 +86,8 @@ end
 
 -- Reduce text to lowercase words so quotes compare regardless of punctuation and quote style.
 local function plainWords(text)
-    return " " .. text:lower():gsub("[^%w\128-\255]+", " "):gsub("\226\128[\147-\157]", " "):gsub("%s+", " ") .. " "
+    text = text:lower():gsub("\226\128.", " "):gsub("\194\160", " "):gsub("[^%w\128-\255]+", " ")
+    return (" " .. text .. " "):gsub("%s+", " ")
 end
 
 -- Ids of the cited notes whose quote really is in the passage. A model asked only for
