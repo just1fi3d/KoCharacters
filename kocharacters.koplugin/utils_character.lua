@@ -161,13 +161,23 @@ local function coreWordsContained(a_low, b_low)
     return true
 end
 
+-- True when both names have a given name and a surname and the given names clearly
+-- differ: "Bessie Weasel" and "Angie Weasel" are relatives, not one person.
+local function haveDifferentGivenNames(a_low, b_low)
+    local wa, wb = coreWords(a_low), coreWords(b_low)
+    if #wa < 2 or #wb < 2 or coreWordsContained(a_low, b_low) then return false end
+    return UtilsCharacter.levenshtein(wa[1], wb[1]) > 2
+end
+
 -- Returns true when two already-lowercased names share a personal-name word
--- token of ≥4 chars. "Kaine Ferron" / "Ferron" → true (shared word).
+-- token of ≥4 chars. "Kaine Ferron" / "Ferron" → true (shared word), but
+-- "Kaine Ferron" / "Atreus Ferron" → false (different given names).
 -- "Temper" / "Temperance" → false. "Burnet di Corte" / "Garin of Lower Corte"
 -- and "Catriana d'Astibar" / "Tomasso d'Astibar bar Sandre" → false: the
 -- shared word is locative, and two characters sharing a home region are not
 -- duplicates.
 local function sharesSignificantWord(a_low, b_low)
+    if haveDifferentGivenNames(a_low, b_low) then return false end
     local wa = significantWords(a_low)
     for w in pairs(significantWords(b_low)) do
         if wa[w] then return true end
